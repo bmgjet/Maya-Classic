@@ -88,12 +88,11 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s_mean);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
-  // the highest Decode figure since Maya started - live or a finished answer's (the server's, kept as each reading beats
-  // it; from 32 tokens on: a few tokens' speed says little)
-  const peak = m.totals && m.totals.peak_decode;
-  const when = peak ? new Date(peak.time * 1000) : null;
-  const at = when ? when.toLocaleString([], new Date().toDateString() === when.toDateString()
-    ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : "";
+  // the highest Decode and prefill figures since Maya started - live or a finished answer's (the server's, kept as each
+  // reading beats it; from 32 tokens on: a few tokens' speed says little)
+  const peak = m.totals && m.totals.peak_decode, peakP = m.totals && m.totals.peak_prefill;
+  const at = (p) => { const w = p && new Date(p.time * 1000); return w ? w.toLocaleString([], new Date().toDateString() === w.toDateString()
+    ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : ""; };
   // (as v1.1.52: the two figures side by side over one chart - decode the area and line, prefill the dashed line)
   return html`<section class="card card--wide tp" aria-label="Throughput">
     <div class="card__head"><span class="card__title">Throughput</span>${a || b ? html`<span class="card__sub">the last minute</span>` : null}</div>
@@ -101,11 +100,13 @@ function Throughput({m}) {
       <div class="speed"><span class="speed__label"><i class="key key--line"></i>Decode · ${many ? `${live.writing} writing` : gen ? "writing now" : live.state === "reading" ? "reading the prompt" : last ? "last request" : "waiting for a request"}</span>
         <div class="speed__row"><span class="speed__big num">${speed == null ? "–" : fmt(speed, 1)}<small>tok/s</small></span>
           ${/* the peak beside the live Decode (below it on a phone), small: a reference, not a second headline */ ""}
-          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
+          <span class="speed__peak num" title=${peak ? `The highest decode speed since Maya started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)}, ${fmt(peak.tokens)} tokens into the answer. Live speeds and finished answers count, from 32 tokens on.`
               : "The highest decode speed since Maya started. Live speeds and finished answers count, from 32 tokens on."}>Peak ${peak ? `${fmt(peak.tok_s, 1)} tok/s` : "–"}</span></div></div>
       <div class="speed" title="Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. While a prompt is read and after: the highest rate of that reading.">
         <span class="speed__label"><i class="key key--dash"></i>Prefill · ${pwhat}</span>
-        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span></div></div>
+        <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span>
+          <span class="speed__peak num" title=${peakP ? `The highest prefill speed since Maya started: ${fmt(peakP.tok_s, 1)} tok/s at ${at(peakP)}, ${fmt(peakP.tokens)} tokens read. Live rates and finished prompts count, from 32 tokens on.`
+              : "The highest prefill speed since Maya started. Live rates and finished prompts count, from 32 tokens on."}>Peak ${peakP ? `${fmt(peakP.tok_s, 1)} tok/s` : "–"}</span></div></div>
     </div>
     <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
       <svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">
@@ -576,11 +577,30 @@ const METRICS = [
   {key: "pcie", label: "PCIe", series: "gpu_pcie_rx_mb", tone: "info"},
   {key: "cpu", label: "CPU", unit: "%", series: "cpu", max: 100},
   {key: "cputemp", label: "CPU temp", unit: "°C", series: "cpu_temp", max: 100, tone: "warn"},
+  {key: "nvmetemp", label: "NVMe temp", unit: "°C", series: "nvme_temp", max: 100, tone: "warn",
+   tip: "The hottest sensor of the hottest NVMe drive (a drive's side sensors run hotter than its composite one). A drive's temperature is a command to the drive: read a few seconds apart, not every second."},
   {key: "ram", label: "System RAM", series: "ram_used", tone: "info",
    tip: "The memory programs use. The file cache is not counted: model files the system keeps in RAM after a read (the n-gram table among them) are given back whenever a program needs the memory."},
   {key: "disk", label: "Disk read", series: "disk_read_mb", tone: "info",
    tip: "What the drives read this second. A file the system already holds in RAM (its file cache) needs no read, so a model or n-gram table read before shows 0."},
 ];
+// The cards' own order, kept in this browser's storage like the page's groups: drag a card's grip (or focus it and
+// press the arrow keys) to move it among the others; the page's "Default" puts them back as Maya writes them.
+function hwOrder() {
+  const want = store.get("mon-hw-order", null), keys = METRICS.map((x) => x.key);
+  const out = Array.isArray(want) ? want.filter((k) => keys.includes(k)) : [];
+  for (const k of keys) if (!out.includes(k)) out.push(k);
+  return out;
+}
+let hwDrag = null, hwSwapAt = 0;   // (the card being dragged; when the last swap happened - the swapped card lands
+                                   // under the pointer, and a swap per 200 ms keeps it from ping-ponging)
+function hwMove(k, to) {
+  const order = hwOrder(), from = order.indexOf(k);
+  if (from < 0 || to < 0 || to >= order.length || to === from) return;
+  order.splice(to, 0, order.splice(from, 1)[0]);
+  store.set("mon-hw-order", order);
+  emit();
+}
 function Hardware({m, gpuEach}) {
   const hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
   // the total (or the mean / the hottest) and its history; with several GPUs the line under it has every GPU's own value -
@@ -611,6 +631,9 @@ function Hardware({m, gpuEach}) {
               : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
+    nvmetemp: [hw.nvme_temp == null ? null : fmt(hw.nvme_temp), "°C",
+               hw.nvme_temp == null ? (hw.nvme_count ? "run Maya elevated to read them" : "no NVMe sensor")
+                                    : (hw.nvme_name || "the drive") + (hw.nvme_count > 1 ? ` · hottest of ${hw.nvme_count}` : "")],
     ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
     disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
@@ -621,8 +644,51 @@ function Hardware({m, gpuEach}) {
     ? "The GPU's busy counter: the share of time any GPU kernel is running. While Maya answers it may read 100% while waiting for experts from RAM or the CPU. Power shows how hard it really works."
     : x.tip);
   const max = {vram: hw.gpu_mem_total, temp: 90, power: hw.gpu_power_limit, ram: hw.ram_total};
+  const cards = hwOrder().map((k) => METRICS.find((x) => x.key === k)).filter(Boolean);
+  const down = (e, k) => {
+    if (e.button) return;                                   // (the primary button or a touch only)
+    e.preventDefault();
+    e.stopPropagation();
+    const grip = e.currentTarget;
+    grip.setPointerCapture(e.pointerId);
+    hwDrag = k;
+    const move = (ev) => {
+      if (Date.now() - hwSwapAt < 200) return;
+      for (const el of document.querySelectorAll(".hw__card")) {
+        const ok = el.dataset.k;
+        if (!ok || ok === k) continue;
+        const r = el.getBoundingClientRect();
+        if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) {
+          hwSwapAt = Date.now();
+          hwMove(k, hwOrder().indexOf(ok));                 // (the card under the pointer takes the dragged one's place)
+          break;
+        }
+      }
+    };
+    const up = () => {
+      hwDrag = null;
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", up);
+      grip.removeEventListener("pointercancel", up);
+      try { grip.releasePointerCapture(e.pointerId); } catch (_) { /* (it re-rendered under the pointer) */ }
+      emit();
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", up);
+    grip.addEventListener("pointercancel", up);
+    emit();
+  };
+  const keys = (e, k) => {
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
+    e.preventDefault();
+    const order = hwOrder(), i = order.indexOf(k);
+    hwMove(k, i + (e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1));
+  };
   return html`<h2 class="mon__h2">Hardware</h2>
-    <div class="hw">${METRICS.map((x) => html`<div class="card hw__card" title=${tipOf(x)}>
+    <div class="hw">${cards.map((x) => html`<div class=${`card hw__card${hwDrag === x.key ? " is-drag" : ""}`} data-k=${x.key} title=${tipOf(x)}>
+      <button type="button" class="hw-grip" aria-label=${`Move the ${x.label} card`}
+        title="Drag to move - the arrow keys move it too" onPointerDown=${(e) => down(e, x.key)} onKeyDown=${(e) => keys(e, x.key)}>
+        <${Icon} name="grip" sm/></button>
       <span class="stat__label">${x.label}</span><${Num} v=${v[x.key][0]} unit=${v[x.key][1]}/>
       <span class=${`hw__sub${each && ["gpu", "vram", "temp", "power", "pcie"].includes(x.key) ? " is-each" : ""}`}>${v[x.key][2]}</span>
       <${Spark} values=${h[x.series]} max=${x.max || max[x.key]} tone=${x.tone || ""}/></div>`)}</div>`;
@@ -683,6 +749,83 @@ function Requests({m}) {
   </section>`;
 }
 
+// ------------------------------------------------------------------ the page's groups, in an order this browser keeps
+// each group is a panel you drag by its title: press the title and move the group above or below the others; the
+// order is kept in this browser's storage, and "Default" in the page's head puts the groups back where Maya writes
+// them.  The banners stay on top: they are alerts, not a group.
+const MON_DEFAULT = ["throughput", "rightnow", "context", "tiers", "gpu", "hardware", "requests"];
+const MON_SECTIONS = {
+  throughput: {label: "Throughput", el: (m) => html`<${Throughput} m=${m}/>`},
+  rightnow: {label: "Right now", el: (m) => html`<${RightNow} m=${m}/>`},
+  context: {label: "Context", visible: (m) => !!(m.engine || {}).max_context,   // (the same the card asks: no context, no card)
+            el: (m) => html`<${ContextCard} m=${m}/>`},
+  tiers: {label: "Expert tiers",
+          visible: (m) => { const t = m.tiers, eng = m.engine || {}, hy4 = eng.engine_kind === "hy4";
+                            if (!(t && t.now) && !(hy4 && +eng.experts > 0)) return false;
+                            return hy4 || t.now.vram_used != null || t.now.ram_used != null; },
+          el: (m) => html`<${Tiers} t=${m.tiers} eng=${m.engine || {}}/>`},
+  gpu: {label: "What fills the GPUs",
+        visible: (m) => !!(m.gpu_map && m.gpu_map.length) || ((m.hardware || {}).gpus || []).length >= GPU_PLAIN_FROM,
+        el: (m) => html`<${GpuMap} m=${m}/>`},
+  hardware: {label: "Hardware", el: (m, x) => html`<${Hardware} m=${m} gpuEach=${x}/>`},
+  requests: {label: "Recent requests", el: (m) => html`<${Requests} m=${m}/>`},
+};
+function monOrder() {
+  const want = store.get("mon-order", null);
+  // ("top" was one group in an earlier build: it splits into Throughput and Right now, kept side by side where it was)
+  const out = (Array.isArray(want) ? want : [])
+    .flatMap((k) => (k === "top" ? ["throughput", "rightnow"] : [k]))
+    .filter((k) => MON_SECTIONS[k]);
+  for (const k of MON_DEFAULT) if (!out.includes(k)) out.push(k);   // (a version's new group joins the page)
+  return out;
+}
+let monDrag = null;   // (the group being dragged: null when none is)
+function monMove(k, to) {
+  const order = monOrder(), from = order.indexOf(k);
+  if (from < 0 || to < 0 || to >= order.length || to === from) return;
+  order.splice(to, 0, order.splice(from, 1)[0]);
+  store.set("mon-order", order);
+  emit();
+}
+function Panel({k, m, gpuEach}) {
+  const s = MON_SECTIONS[k];
+  if (!s) return null;
+  // the group's title is the handle: press it and drag the group above or below the others.  The wrapper is the
+  // element that survives the re-renders, so the pointer stays captured through them.
+  const down = (e) => {
+    if (e.button) return;                                       // (the primary button or a touch only)
+    if (!e.target.closest(".card__title, .mon__h2")) return;    // (only a group's title starts a drag)
+    e.preventDefault();
+    const box = e.currentTarget;
+    box.setPointerCapture(e.pointerId);
+    monDrag = k;
+    const move = (ev) => {
+      const els = [...document.querySelectorAll(".mon__panel")];
+      const i = els.findIndex((el) => el.dataset.k === k);
+      if (i < 0) return;
+      const above = els[i - 1], below = els[i + 1];
+      let to = i;
+      if (above && ev.clientY < above.getBoundingClientRect().top + above.getBoundingClientRect().height / 2) to = i - 1;
+      else if (below && ev.clientY > below.getBoundingClientRect().top + below.getBoundingClientRect().height / 2) to = i + 1;
+      if (to !== i) monMove(k, to);                             // (live: the panels swap under the pointer)
+    };
+    const end = () => {
+      monDrag = null;
+      box.removeEventListener("pointermove", move);
+      box.removeEventListener("pointerup", end);
+      box.removeEventListener("pointercancel", end);
+      try { box.releasePointerCapture(e.pointerId); } catch (_) { /* (it re-rendered under the pointer) */ }
+      emit();
+    };
+    box.addEventListener("pointermove", move);
+    box.addEventListener("pointerup", end);
+    box.addEventListener("pointercancel", end);
+    emit();
+  };
+  return html`<div class=${`mon__panel${monDrag === k ? " is-drag" : ""}`} data-k=${k} onPointerDown=${down}>
+    ${s.el(m, gpuEach)}</div>`;
+}
+
 // ------------------------------------------------------------------ the page
 export function MonitorPage() {
   const m = S.metrics;
@@ -690,6 +833,12 @@ export function MonitorPage() {
   const copy = async () => {
     try { await copyText(await fetchReport(), true); toast("success", "Report copied", "Paste it into a GitHub issue - read it first."); }
     catch (e) { toast("error", "No report", e.message, 5000); }
+  };
+  const resetOrder = () => {
+    store.set("mon-order", null);
+    store.set("mon-hw-order", null);
+    emit();
+    toast("success", "Layout is back", "The page's groups and the hardware cards are where Maya puts them again.");
   };
   // the GPU card's rows carry each GPU's readings (several GPUs): the hardware cards then keep their totals
   const reads = (m && (m.hardware || {}).gpus) || [];
@@ -707,16 +856,13 @@ export function MonitorPage() {
       <div class="mon__head">
         <div><h1>Monitor</h1><p>The model, its experts and this machine, live.</p></div>
         <div class="mon__acts"><span class=${`pill pill--${st.tone}`} role="status"><i class="status__dot"></i>${st.text}</span>
+          <button type="button" class="btn btn--secondary btn--sm" onClick=${resetOrder}><${Icon} name="undo" sm/>Default</button>
           <button type="button" class="btn btn--secondary btn--sm" onClick=${copy}><${Icon} name="report" sm/>Copy report</button></div>
       </div>
       ${m ? html`
         <${Banners} m=${m}/>
-        <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
-        <${ContextCard} m=${m}/>
-        <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
-        <${GpuMap} m=${m}/>
-        <${Hardware} m=${m} gpuEach=${gpuEach}/>
-        <${Requests} m=${m}/>`
+        ${monOrder().filter((k) => !MON_SECTIONS[k].visible || MON_SECTIONS[k].visible(m, gpuEach))
+                     .map((k) => html`<${Panel} k=${k} key=${k} m=${m} gpuEach=${gpuEach}/>`)}`
       : html`<div class="card mon__wait">${S.conn === "down" ? "The server is not reachable. It may be starting, or stopped."
                                         : S.conn === "key" ? "This server needs its API key: add it in Settings › Connect your tools."
                                         : "Waiting for the first reading…"}</div>`}
