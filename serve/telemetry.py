@@ -1710,6 +1710,71 @@ def _mb_temps_windows():
     return out
 
 
+SENSOR_NAMES_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "sensor-names.json")
+_names_overrides_at = None
+_names_overrides: dict = {}
+
+
+def _sensor_name_overrides():
+    """The names the user gave the sensors: sensor-names.json in the Maya folder's root, {"<hwmon chip>": ["name",
+    ...]} in the order the kernel reports them.  Re-read when the file changes; a missing or broken file simply
+    leaves the kernel's (often absent) names alone."""
+    global _names_overrides_at, _names_overrides
+    try:
+        at = os.stat(SENSOR_NAMES_FILE).st_mtime
+        if at != _names_overrides_at:
+            with open(SENSOR_NAMES_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            _names_overrides = d if isinstance(d, dict) else {}
+            _names_overrides_at = at
+    except OSError:
+        pass
+    except ValueError:
+        _names_overrides, _names_overrides_at = {}, None
+    return _names_overrides
+
+
+def _apply_name_overrides(mb):
+    """The user's names over the kernel's, per sensor, truncated to the readings there are."""
+    if not mb:
+        return mb
+    ov = _sensor_name_overrides().get(mb.get("chip")) or []
+    if not ov:
+        return mb
+    temps = mb.get("temps") or []
+    names = list(mb.get("names") or [None] * len(temps))
+    for i, n in enumerate(ov[:len(temps)]):
+        if n:
+            names[i] = n
+    mb["names"] = names[:len(temps)] or None
+    return mb
+
+
+POWER_SETTINGS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "power-settings.json")
+POWER_COUNTERS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "power-counters.json")
+_power_set_at = None
+_power_set: dict = {}
+
+
+def _power_settings():
+    """The user's power accounting, from power-settings.json in the Maya folder's root: {"rate": what a kWh costs,
+    "currency": its symbol, "baseline_w": the watts the measured cards do not see (fans, RAM, the drives).  Re-read
+    when the file changes; absent or broken: no rate, no baseline."""
+    global _power_set_at, _power_set
+    try:
+        at = os.stat(POWER_SETTINGS_FILE).st_mtime
+        if at != _power_set_at:
+            with open(POWER_SETTINGS_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            _power_set = d if isinstance(d, dict) else {}
+            _power_set_at = at
+    except OSError:
+        pass
+    except ValueError:
+        _power_set, _power_set_at = {}, None
+    return _power_set
+
+
 def board_sensors(roots=None):
     """(motherboard, NIC) temperature readings, each None when the machine has none.  Linux reads the kernel's
     hwmon: the motherboard's is the Gigabyte WMI chip's or a Nuvoton/ITE super I/O's (every sensor it reports,
@@ -1724,7 +1789,7 @@ def board_sensors(roots=None):
             _mb_win_at = now
             temps = _mb_temps_windows()
             _mb_win_cached = temps or None
-        return ({"chip": "acpi", "temps": _mb_win_cached} if _mb_win_cached else None), None
+        return (_apply_name_overrides({"chip": "acpi", "temps": _mb_win_cached, "names": None}) if _mb_win_cached else None), None
     if roots is None:
         roots = [SYSFS]
         if CPU_SENSOR_ROOT and CPU_SENSOR_ROOT != SYSFS:
@@ -1740,7 +1805,7 @@ def board_sensors(roots=None):
                 files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
             except OSError:
                 continue
-            temps = []
+            temps, names = [], []
             for name in files:
                 try:
                     with open(os.path.join(d, name), encoding="utf-8") as f:
@@ -1749,15 +1814,21 @@ def board_sensors(roots=None):
                     continue
                 if t > 0:
                     temps.append(t / 1000.0)
+                    try:
+                        with open(os.path.join(d, name[:-len("_input")] + "_label"), encoding="utf-8") as f:
+                            lab = f.read().strip()
+                    except (OSError, ValueError, TypeError):
+                        lab = ""
+                    names.append(lab or None)
             if not temps:
                 continue
             if mb is None and chip in MB_TEMP_CHIPS:
-                mb = {"chip": chip, "temps": temps}
+                mb = {"chip": chip, "temps": temps, "names": names}
             elif nic is None and chip in ifaces:
                 nic = {"name": chip, "temps": temps}
         if mb is not None and nic is not None:
             break
-    return mb, nic
+    return _apply_name_overrides(mb), nic
 
 
 # The NVMe drives' temperatures: a drive's temperature is a command to the drive (its SMART health log), so the
@@ -2047,6 +2118,7 @@ class Telemetry:
         self._slow = False
         self.lock = threading.Lock()
         self.now: dict = {}
+        self._peaks: dict = {}                         # (the temps' remembered peaks: the hottest reading of each sensor since this server started)
         self.hist = collections.defaultdict(lambda: collections.deque(maxlen=HISTORY))
         idx = list(gpu_indices) if gpu_indices and len(gpu_indices) > 1 else [gpu_index]
         self.nv = None
@@ -2089,6 +2161,20 @@ class Telemetry:
         self._nvme_at = time.monotonic()      # (the drives' temperatures are read at most every few seconds: a
         self._nvme_every = NVME_WIN_EVERY_S if WINDOWS else NVME_EVERY_S   # drive's temperature is a command to it)
         self._nvme = []
+        # (the power totals the Monitor's cards remember: the energy integrated from the measured watts and the
+        # baseline, kept in power-counters.json so they survive a restart)
+        self._energy_wh = 0.0
+        self._energy_since = None
+        self._energy_at = time.monotonic()
+        self._counters_at = 0.0
+        try:
+            with open(POWER_COUNTERS_FILE, encoding="utf-8") as f:
+                c = json.load(f)
+            if isinstance(c, dict):
+                self._energy_wh = float(c.get("energy_wh") or 0.0)
+                self._energy_since = c.get("first_seen")
+        except (OSError, ValueError, TypeError):
+            pass
         if start:
             threading.Thread(target=self._loop, daemon=True).start()
 
@@ -2179,11 +2265,21 @@ class Telemetry:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        # (the drives' cumulative counters, since boot: psutil's, over all of them at once - the same call _disk's)
+        if self.ps:
+            try:
+                c = self.ps.disk_io_counters()
+                if c is not None:
+                    s["disk_read_total"] = c.read_bytes
+                    s["disk_write_total"] = c.write_bytes
+            except (OSError, RuntimeError):
+                pass
         s["cpu_temp"] = cpu_temp()
         s["cpu_power"] = cpu_power()
         mb, nic = board_sensors()
         s["mb_temp"] = max(mb["temps"]) if mb else None
         s["mb_temps"] = mb["temps"] if mb else None
+        s["mb_names"] = (mb.get("names") if mb else None)
         s["mb_chip"] = mb["chip"] if mb else None
         s["nic_temp"] = max(nic["temps"]) if nic else None
         s["nic_temps"] = nic["temps"] if nic else None
@@ -2196,6 +2292,42 @@ class Telemetry:
         s["nvme_temp"] = hot[1] if hot else None
         s["nvme_name"] = hot[0] if hot else None
         s["nvme_count"] = len(self._nvme) or None
+        # (the peaks the temp cards remember: the hottest reading of each sensor since this server started)
+        peaks = self._peaks
+        for k in ("cpu_temp", "gpu_temp", "nvme_temp"):
+            v = s.get(k)
+            if v is not None and (peaks.get(k) is None or v > peaks[k]):
+                peaks[k] = v
+            s[k + "_peak"] = peaks.get(k)
+        mb_temps = (mb["temps"] if mb else None) or []
+        mb_peaks = peaks.setdefault("mb", [])
+        for i, t in enumerate(mb_temps):
+            s["mb_t" + str(i)] = t
+            if len(mb_peaks) <= i:
+                mb_peaks.append(t)
+            elif t > mb_peaks[i]:
+                mb_peaks[i] = t
+        s["mb_temps_peak"] = list(mb_peaks[:len(mb_temps)]) if mb_temps else None
+        # (the power accounting: the CPU's and GPU's measured watts plus the user's baseline - for the parts with no
+        # power reading of their own - integrated into the energy the cards remember, and priced at the rate)
+        pw = _power_settings()
+        baseline = pw.get("baseline_w") or 0
+        rate = pw.get("rate")
+        watts = (s.get("cpu_power") or 0) + (s.get("gpu_power") or 0) + (baseline or 0)
+        now_e = time.monotonic()
+        self._energy_wh += max(0.0, now_e - self._energy_at) * watts / 3600.0
+        self._energy_at = now_e
+        if self._energy_since is None and watts > 0:
+            self._energy_since = time.time()
+        s["power_baseline_w"] = baseline or None
+        s["power_rate"] = rate
+        s["power_currency"] = pw.get("currency") or "$"
+        s["energy_wh"] = round(self._energy_wh, 1)
+        s["energy_since"] = self._energy_since
+        s["power_cost"] = round(self._energy_wh / 1000.0 * float(rate), 4) if rate is not None else None
+        if now_e - self._counters_at >= 60.0:
+            self._counters_at = now_e
+            self._save_counters()
         if self.extra:
             try:
                 s.update(self.extra())
@@ -2211,8 +2343,19 @@ class Telemetry:
 
     def stop(self) -> None:
         """The sampler thread ends (its server stopped): no more readings."""
+        self._save_counters()
         self._stopped.set()
         self._wake.set()
+
+    def _save_counters(self) -> None:
+        """The remembered energy to its file (power-counters.json), atomically: a restart picks the total up again."""
+        try:
+            tmp = POWER_COUNTERS_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"energy_wh": round(self._energy_wh, 1), "first_seen": self._energy_since}, f)
+            os.replace(tmp, POWER_COUNTERS_FILE)
+        except OSError:
+            pass
 
     def pause(self) -> float:
         """The seconds to the next reading."""
@@ -2237,7 +2380,8 @@ class Telemetry:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
                           "nvme_temp", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean",
-                          "cpu_power", "mb_temp", "nic_temp"):
+                          "cpu_power", "mb_temp", "nic_temp", "mb_t0", "mb_t1", "mb_t2", "mb_t3",
+                          "mb_t4", "mb_t5", "mb_t6", "mb_t7", "disk_read_total", "energy_wh", "power_cost"):
                     v = s.get(k)
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)

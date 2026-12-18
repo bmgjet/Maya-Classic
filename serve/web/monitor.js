@@ -649,19 +649,21 @@ const METRICS = [
    tip: "The CPU's package power: on Ryzen from zenpower's SVI2 telemetry (a kernel module - with no loaded chip reporting power this card stays empty), on Intel from the CPU driver's own. The whole package: cores, SoC and memory controller together. Windows exposes no standard package-power API, so the card stays empty there."},
   {key: "nvmetemp", label: "NVMe temp", unit: "°C", series: "nvme_temp", max: 100, tone: "warn",
    tip: "The hottest sensor of the hottest NVMe drive (a drive's side sensors run hotter than its composite one). A drive's temperature is a command to the drive: read a few seconds apart, not every second."},
-  {key: "mbtemp", label: "Mobo temp", unit: "°C", series: "mb_temp", max: 100, tone: "warn",
-   tip: "The hottest of the motherboard's own sensors (Gigabyte's WMI chip, or a Nuvoton/ITE super I/O on Linux; the board's ACPI thermal zones on Windows, when it exposes any and WMI lets them be read); the card's note lists every reading. Desktop DDR4 sticks carry no sensor of their own, so a RAM temperature does not exist on such hardware."},
-  {key: "nictemp", label: "NIC temp", unit: "°C", series: "nic_temp", max: 100, tone: "warn",
-   tip: "The network card's PHY and MAC temperatures - its hwmon chip is named after the interface. Linux only: Windows exposes no NIC temperature."},
   {key: "ram", label: "System RAM", series: "ram_used", tone: "info",
    tip: "The memory programs use. The file cache is not counted: model files the system keeps in RAM after a read (the n-gram table among them) are given back whenever a program needs the memory."},
   {key: "disk", label: "Disk read", series: "disk_read_mb", tone: "info",
    tip: "What the drives read this second. A file the system already holds in RAM (its file cache) needs no read, so a model or n-gram table read before shows 0."},
+  {key: "disktotal", label: "Disk read total", series: "disk_read_total", tone: "info",
+   tip: "Everything the drives have read since this boot, summed over them - the model's files among it. A reboot starts the count again."},
+  {key: "energy", label: "Energy used", series: "energy_wh", tone: "info",
+   tip: "The CPU's and GPU's measured power plus the baseline from Settings › Power & cost (the parts with no reading of their own - fans, RAM, the drives), integrated over time. Remembered across restarts."},
+  {key: "cost", label: "Power cost", series: "power_cost", tone: "info",
+   tip: "What the energy used has cost at the rate from Settings › Power & cost. Remembered across restarts; no rate set, no figure."},
 ];
 // The cards' own order, kept in this browser's storage like the page's groups: drag a card's grip (or focus it and
 // press the arrow keys) to move it among the others; the page's "Default" puts them back as Maya writes them.
-function hwOrder() {
-  const want = store.get("mon-hw-order", null), keys = METRICS.map((x) => x.key);
+function hwOrder(mets = METRICS) {
+  const want = store.get("mon-hw-order", null), keys = mets.map((x) => x.key);
   const out = Array.isArray(want) ? want.filter((k) => keys.includes(k)) : [];
   for (const k of keys) if (!out.includes(k)) out.push(k);
   return out;
@@ -693,11 +695,17 @@ function Hardware({m, gpuEach}) {
   const topo = memoryTopology(m);
   const vramUnifiedSub = topo.mode === "unified" ? (topo.carveOut ? "unified carve-out" : "shared with system RAM") : "";
   const ramUnifiedSub = topo.mode === "unified" && !topo.carveOut ? "includes GPU memory" : "";
+  // (the board's own sensors, one card each: their label when the kernel has one, "Board N" when it has not)
+  const mbTemps = hw.mb_temps || [], mbPeaks = hw.mb_temps_peak || [], mbNames = hw.mb_names || [];
+  const mbCards = mbTemps.map((t, i) => ({key: `mb${i}`, label: mbNames[i] || `Board ${i + 1}`, unit: "°C",
+    series: `mb_t${i}`, max: 100, tone: "warn",
+    tip: `One of the motherboard's own sensors (${hw.mb_chip || "the board's chip"}), numbered as the kernel reports them; their names come from the kernel or from sensor-names.json in the Maya folder, so a card can be renamed there. The card's note remembers the peak since Maya started. On Windows these are the board's ACPI thermal zones, when it exposes any. Desktop DDR4 sticks carry no sensor of their own, so a RAM temperature does not exist on such hardware.`}));
+  const mets = [...mbCards, ...METRICS];
   const v = {
     gpu: [hw.gpu_util == null ? null : fmt(hw.gpu_util), "%", each ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : multi ? `mean of ${gpus.length} cards` : st.gpu_name || ""],
     vram: [hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
            each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : [multi ? `${gpus.length} cards` : "", vramUnifiedSub, eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : ""].filter(Boolean).join(" · ")],
-    temp: [hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : multi ? `hottest of ${gpus.length} cards` : ""],
+    temp: [hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C", [each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : multi ? `hottest of ${gpus.length} cards` : "", hw.gpu_temp_peak != null ? `peak ${fmt(hw.gpu_temp_peak)} °C` : ""].filter(Boolean).join(" · ")],
     power: [hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
             each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
                  : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${multi ? (limN === gpus.length ? ` (all ${gpus.length} cards)` : ` (${limN} of ${gpus.length} cards)`) : ""}` : ""],
@@ -707,27 +715,39 @@ function Hardware({m, gpuEach}) {
          each ? per((g) => `${sameLink ? "" : `${link(g)} `}${g.pcie_rx_mb == null ? "" : rate(g.pcie_rx_mb)}`.trim())
               : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
-    cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
+    cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor" + (hw.cpu_temp_peak != null ? ` · peak ${fmt(hw.cpu_temp_peak)} °C` : "")],
     cpupower: [hw.cpu_power == null ? null : fmt(hw.cpu_power), "W", hw.cpu_power == null ? "no CPU power sensor" : "package power"],
     nvmetemp: [hw.nvme_temp == null ? null : fmt(hw.nvme_temp), "°C",
                hw.nvme_temp == null ? (hw.nvme_count ? "run Maya elevated to read them" : "no NVMe sensor")
-                                     : (hw.nvme_name || "the drive") + (hw.nvme_count > 1 ? ` · hottest of ${hw.nvme_count}` : "")],
-    mbtemp: [hw.mb_temp == null ? null : fmt(hw.mb_temp), "°C",
-             hw.mb_temp == null ? "no board sensor"
-               : (hw.mb_chip || "board") + " · " + (hw.mb_temps || []).map((t) => fmt(t)).join(" / ") + " °C"],
-    nictemp: [hw.nic_temp == null ? null : fmt(hw.nic_temp), "°C",
-              hw.nic_temp == null ? "no NIC sensor" : (hw.nic_name || "the NIC") + " PHY/MAC"],
+                                     : (hw.nvme_name || "the drive") + (hw.nvme_count > 1 ? ` · hottest of ${hw.nvme_count}` : "")
+                                       + (hw.nvme_temp_peak != null ? ` · peak ${fmt(hw.nvme_temp_peak)} °C` : "")],
     ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", [ramUnifiedSub, eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""].filter(Boolean).join(" · ")],
     disk: hw.disk_read_mb == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
+    disktotal: hw.disk_read_total == null ? [null, "", st.psutil ? "" : "needs psutil (setup installs it)"]
+      : [hw.disk_read_total >= 1e12 ? fmt(hw.disk_read_total / 1e12, 2) : fmt(hw.disk_read_total / 1e9, hw.disk_read_total >= 1e10 ? 0 : 1),
+         hw.disk_read_total >= 1e12 ? "TB" : "GB",
+         hw.disk_write_total == null ? "since boot"
+           : `since boot · wrote ${hw.disk_write_total >= 1e12 ? `${fmt(hw.disk_write_total / 1e12, 1)} TB` : `${fmt(hw.disk_write_total / 1e9, 0)} GB`}`],
+    energy: hw.energy_wh == null ? [null, "Wh", ""]
+      : [hw.energy_wh >= 1000 ? fmt(hw.energy_wh / 1000, 2) : fmt(hw.energy_wh, hw.energy_wh >= 100 ? 0 : 1),
+         hw.energy_wh >= 1000 ? "kWh" : "Wh",
+         ["CPU + GPU" + (hw.power_baseline_w ? ` + ${fmt(hw.power_baseline_w, 0)} W baseline` : ""),
+          hw.energy_since ? `since ${new Date(hw.energy_since * 1000).toLocaleDateString([], {month: "short", day: "numeric"})}` : ""].filter(Boolean).join(" · ")],
+    cost: hw.power_cost == null ? [null, "", hw.power_rate == null ? "no rate yet - Settings › Power & cost" : ""]
+      : [fmt(hw.power_cost, 2), hw.power_currency || "$", `at ${hw.power_currency || "$"}${fmt(hw.power_rate)} per kWh`],
   };
+  for (const x of mbCards) {
+    const i = +x.key.slice(2);
+    v[x.key] = [fmt(mbTemps[i]), "°C", mbPeaks[i] != null ? `peak ${fmt(mbPeaks[i])} °C` : (hw.mb_chip || "board sensor")];
+  }
   const nonNvidia = gpuRestLabel(m) !== "CUDA and the rest";
   const tipOf = (x) => (x.key === "gpu" && nonNvidia
     ? "The GPU's busy counter: the share of time any GPU kernel is running. While Maya answers it may read 100% while waiting for experts from RAM or the CPU. Power shows how hard it really works."
     : x.tip);
   const max = {vram: hw.gpu_mem_total, temp: 90, power: hw.gpu_power_limit, ram: hw.ram_total};
-  const cards = hwOrder().map((k) => METRICS.find((x) => x.key === k)).filter(Boolean);
+  const cards = hwOrder(mets).map((k) => mets.find((x) => x.key === k)).filter(Boolean);
   const down = (e, k) => {
     if (e.button) return;                                   // (the primary button or a touch only)
     e.preventDefault();
@@ -743,7 +763,7 @@ function Hardware({m, gpuEach}) {
         const r = el.getBoundingClientRect();
         if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) {
           hwSwapAt = Date.now();
-          hwMove(k, hwOrder().indexOf(ok));                 // (the card under the pointer takes the dragged one's place)
+          hwMove(k, hwOrder(mets).indexOf(ok));                 // (the card under the pointer takes the dragged one's place)
           break;
         }
       }
@@ -764,7 +784,7 @@ function Hardware({m, gpuEach}) {
   const keys = (e, k) => {
     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key)) return;
     e.preventDefault();
-    const order = hwOrder(), i = order.indexOf(k);
+    const order = hwOrder(mets), i = order.indexOf(k);
     hwMove(k, i + (e.key === "ArrowUp" || e.key === "ArrowLeft" ? -1 : 1));
   };
   return html`<h2 class="mon__h2">Hardware</h2>

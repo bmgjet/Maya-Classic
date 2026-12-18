@@ -7829,6 +7829,20 @@ def make_handler(svc: Service):
                 if self._authorized():
                     from serve import gpu_limits
                     self._json(200, gpu_limits.limits())
+            elif path == "/api/cpu/limits":
+                # Settings > CPU limits: the Ryzen SMU's thermal limit and Curve Optimizer offsets, read live
+                if self._authorized():
+                    from serve import cpu_limits
+                    self._json(200, cpu_limits.limits())
+            elif path == "/api/power-settings":
+                # Settings > Power & cost: the rate, the currency and the baseline the power cards account with
+                if self._authorized():
+                    try:
+                        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                              "power-settings.json"), encoding="utf-8") as f:
+                            self._json(200, json.load(f))
+                    except (OSError, ValueError):
+                        self._json(200, {})
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
@@ -7989,6 +8003,48 @@ def make_handler(svc: Service):
                     try:
                         req = json.loads(body or b"{}")
                         out = gpu_limits.apply(req if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
+                if path == "/api/cpu/limits":
+                    from serve import cpu_limits
+                    body = self._body()
+                    if not self._own_page("the CPU limits can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        out = cpu_limits.apply(req if isinstance(req, dict) else None)
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, out)
+                    return
+                if path == "/api/power-settings":
+                    body = self._body()
+                    if not self._own_page("the power settings can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict):
+                            raise ValueError("a JSON object was expected")
+                        out = {}
+                        if req.get("rate") is not None and req.get("rate") != "":
+                            r = float(req["rate"])
+                            if not 0 <= r <= 10:
+                                raise ValueError("the rate must be between 0 and 10 per kWh")
+                            out["rate"] = round(r, 4)
+                        if req.get("currency"):
+                            out["currency"] = str(req["currency"]).strip()[:4]
+                        if req.get("baseline_w") is not None and req.get("baseline_w") != "":
+                            b = float(req["baseline_w"])
+                            if not 0 <= b <= 500:
+                                raise ValueError("the baseline must be between 0 and 500 W")
+                            out["baseline_w"] = round(b, 1)
+                        p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "power-settings.json")
+                        with open(p, "w", encoding="utf-8") as f:
+                            json.dump(out, f, indent=1)
                     except (TypeError, ValueError, OSError) as e:
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return

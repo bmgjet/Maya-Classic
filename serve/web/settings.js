@@ -22,6 +22,8 @@ const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
                              {id: "gpu", label: "GPU limits", icon: "gpu"},
+                             {id: "cpu", label: "CPU limits", icon: "cpu"},
+                             {id: "power", label: "Power & cost", icon: "bolt"},
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "tools", label: "MCP tools", icon: "tool"}]},
@@ -676,7 +678,115 @@ function GpuLimits() {
       <b class="num">–</b></div>`}`;
 }
 
-const BODIES = {general: General, chat: ChatDefaults, gpu: GpuLimits, instr: Instructions, connect: Connect,
+// Settings > CPU limits: an AMD Ryzen's own limits through the ryzen_smu driver - the SMU thermal limit (the
+// ceiling where the CPU holds itself back; the boot service re-applies its default on every restart) and the PBO
+// Curve Optimizer offsets (the undervolt: negative only, the hardware clamps at -30).  The thermal limit has no
+// readable register: its slider starts at the boot default, or at what this server last set.  No ryzen_smu driver:
+// the page says so.
+function CpuLimits() {
+  const [L, setL] = useState(null), [busy, setBusy] = useState(false), [drag, setDrag] = useState({});
+  const timer = useRef(null);
+  const load = async () => { try { setL(await api("api/cpu/limits")); } catch (e) { setL({smu: false}); } };
+  useEffect(() => { load(); return () => clearTimeout(timer.current); }, []);
+  const intro = "The CPU's own limits, set through the ryzen_smu driver. They hold until the next restart, when the boot services re-apply theirs; setting them needs Maya's own rights (root on Linux).";
+  if (!L) return html`<${Head} title="CPU limits" intro=${intro}/>`;
+  if (!L.smu) return html`<${Head} title="CPU limits" intro=${intro}/>
+    <p class="card__note">No ryzen_smu driver on this machine: the thermal limit and the Curve Optimizer offsets are AMD Ryzen's, read and set through its SMU on Linux. There is nothing to set here.</p>`;
+  const th = L.thermal, cv = L.curve;
+  const commit = async (body, what) => {
+    setBusy(true); setDrag({});
+    try { setL(await api("api/cpu/limits", {method: "POST", body})); toast("success", what, "It holds until the next restart."); }
+    catch (e) { toast("error", "Not set", e.message, 8000); load(); }
+    finally { setBusy(false); }
+  };
+  const slide = (k, v, body, what) => {
+    setDrag({...drag, [k]: v});
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => commit(body(v), what), 600);   // (one set per drag gesture, not per pixel)
+  };
+  const thv = drag.temp != null ? drag.temp : th ? (th.configured_c != null ? th.configured_c : th.default_c) : null;
+  const cvv = drag.curve != null ? drag.curve : cv && cv.offsets && cv.offsets.length ? cv.offsets[0] : 0;
+  return html`<${Head} title="CPU limits" intro=${intro}/>
+    <p class="card__note">${L.cpu || "AMD Ryzen"} · ${L.cores} cores${th && th.configured_c != null ? ` · set to ${th.configured_c} °C this run` : ""}</p>
+    ${th ? html`<div class="set-slider">
+      <label for="cpu-temp"><span>Thermal limit</span><span class="set-row__sub">the CPU's own ceiling · boot default ${th.default_c} °C · ${th.min_c}–${th.max_c} °C</span></label>
+      <input id="cpu-temp" type="range" class="range" min=${th.min_c} max=${th.max_c} step=${1} value=${thv} disabled=${busy}
+        onInput=${(e) => slide("temp", +e.target.value, (v) => ({thermal_limit_c: v}), "Thermal limit set")}/>
+      <b class="num">${thv != null ? fmt(thv) : "–"} °C</b></div>` : null}
+    ${cv ? html`<div class="set-slider">
+      <label for="cpu-curve"><span>Curve Optimizer offset</span><span class="set-row__sub">the PBO undervolt, applied to every core · negative only · the hardware clamps at ${cv.min}</span></label>
+      <input id="cpu-curve" type="range" class="range" min=${cv.min} max=${0} step=${1} value=${cvv} disabled=${busy}
+        onInput=${(e) => slide("curve", +e.target.value, (v) => ({curve_offset: v}), "Curve offset set")}/>
+      <b class="num">${fmt(cvv)}</b></div>
+      <p class="card__note">${(cv.offsets || []).map((o, i) => `Core ${i}: ${o}`).join(" · ")}</p>
+      <div class="set-row set-row--top">
+        <span class="set-row__text"><span class="set-row__label">Curve offsets</span>
+          <span class="set-row__sub">Every core's offset back to 0.</span></span>
+        <span class="set-row__ctl"><button type="button" class="btn btn--secondary btn--sm" disabled=${busy}
+          onClick=${() => commit({curve_reset: true}, "Curve offsets reset")}>Reset to 0</button></span></div>` : null}`;
+}
+
+// Settings > Power & cost: what the Monitor's power cards account with - the rate of electricity per kWh, its
+// currency, and a baseline in watts for the parts with no power reading of their own (fans, RAM, the drives).  The
+// energy and the cost totals are remembered across restarts (power-counters.json); these settings live in
+// power-settings.json.  No rate: the cost card says so until one is set.
+function PowerCost() {
+  const [P, setP] = useState(null), [busy, setBusy] = useState(false);
+  const [rate, setRate] = useState(""), [currency, setCurrency] = useState("$"), [baseline, setBaseline] = useState("");
+  const load = async () => {
+    try {
+      const j = await api("api/power-settings");
+      setP(j || {});
+      setRate(j && j.rate != null ? String(j.rate) : "");
+      setCurrency(j && j.currency ? j.currency : "$");
+      setBaseline(j && j.baseline_w != null ? String(j.baseline_w) : "");
+    } catch (e) { setP({}); }
+  };
+  useEffect(() => { load(); }, []);
+  const intro = "What the Monitor's power cards account with: the rate of electricity per kWh and its currency, plus a baseline in watts for the parts with no power reading of their own - fans, RAM, the drives (20 W is a reasonable desktop baseline). The energy and cost totals are remembered across restarts.";
+  const rBad = rate.trim() !== "" && !(+rate >= 0 && +rate <= 10);
+  const bBad = baseline.trim() !== "" && !(+baseline >= 0 && +baseline <= 500);
+  const changed = P ? (rate.trim() === "" ? P.rate == null : +rate !== +P.rate)
+    || currency !== (P.currency || "$")
+    || (baseline.trim() === "" ? P.baseline_w == null : +baseline !== +P.baseline_w) : false;
+  const save = async () => {
+    setBusy(true);
+    try {
+      await api("api/power-settings", {method: "POST", body: {rate: rate.trim() === "" ? null : +rate, currency, baseline_w: baseline.trim() === "" ? null : +baseline}});
+      toast("success", "Power settings saved", "The cards account with them from the next reading.");
+      load();
+    } catch (e) { toast("error", "Not saved", e.message, 8000); }
+    finally { setBusy(false); }
+  };
+  if (!P) return html`<${Head} title="Power & cost" intro=${intro}/>`;
+  return html`<${Head} title="Power & cost" intro=${intro}/>
+    <div class="set-block">
+      <label class="field"><span class="field__label">Rate per kWh</span>
+        <span class="set-row__sub">What a kilowatt-hour costs, in ${currency || "$"} - the cost card multiplies the energy used by it. Empty: the cost card stays empty.</span>
+        <span class="set-row__ctl"><input id="set-power-rate" class="input input--num" inputmode="decimal" value=${rate}
+          aria-invalid=${rBad ? "true" : "false"} aria-label="Rate per kWh"
+          onInput=${(e) => setRate(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === "Enter" && changed && !rBad && !bBad && !busy) save(); }}/></span></label>
+      <label class="field"><span class="field__label">Currency</span>
+        <span class="set-row__sub">The symbol the cost card shows (up to 4 characters).</span>
+        <span class="set-row__ctl"><input id="set-power-currency" class="input" value=${currency} maxLength=${4}
+          aria-label="Currency symbol" onInput=${(e) => setCurrency(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === "Enter" && changed && !rBad && !bBad && !busy) save(); }}/></span></label>
+      <label class="field"><span class="field__label">Baseline watts</span>
+        <span class="set-row__sub">Added to the CPU's and GPU's measured power for the energy total: the parts with no reading of their own - fans, RAM, the drives. 0: none.</span>
+        <span class="set-row__ctl"><input id="set-power-baseline" class="input input--num" inputmode="numeric" value=${baseline}
+          aria-invalid=${bBad ? "true" : "false"} aria-label="Baseline watts"
+          onInput=${(e) => setBaseline(e.target.value)}
+          onKeyDown=${(e) => { if (e.key === "Enter" && changed && !rBad && !bBad && !busy) save(); }}/></span></label>
+      ${changed || rBad || bBad ? html`<span class="set-row__ctl"><button type="button" class="btn btn--primary btn--sm"
+        disabled=${!!(rBad || bBad) || busy} onClick=${save}>${busy ? "Saving…" : "Save"}</button></span>` : null}
+      ${rBad ? html`<span class="set-row__sub" role="alert">The rate must be a number from 0 to 10.</span>` : null}
+      ${bBad ? html`<span class="set-row__sub" role="alert">The baseline must be a number from 0 to 500.</span>` : null}
+    </div>
+    <p class="card__note">The totals remember across restarts: the energy in watt-hours, the cost at the rate above. The disk card counts what the drives have read since this boot.</p>`;
+}
+
+const BODIES = {general: General, chat: ChatDefaults, gpu: GpuLimits, cpu: CpuLimits, power: PowerCost, instr: Instructions, connect: Connect,
                 tools: Tools, usage: Usage, savings: Savings, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), body = useRef(null);
