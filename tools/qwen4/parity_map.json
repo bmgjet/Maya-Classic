@@ -769,6 +769,7 @@
     "key:vram_used",
     "key:ram_used",
     "key:ram_gb",
+    "key:ram_kind",
     "key:vram_gb",
     "key:ram",
     "key:ssd_gb",
@@ -1352,6 +1353,7 @@
     "key:drafting",
     "key:draft",
     "branch:maya.py:keep_drafting",
+    "branch:maya.py:set_drafting",
     "branch:maya.py:hy4_engine_drafting",
     "branch:maya.py:hy4_both_drafters",
     "branch:serve/server.py:speculation_modes"
