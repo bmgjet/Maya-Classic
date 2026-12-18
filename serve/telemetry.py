@@ -1605,6 +1605,159 @@ def cpu_temp(roots=None):
     return best if best is not None else _cpu_temp_of(CPU_TEMP_FALLBACK, found)
 
 
+# The CPU's package power (W) and the board's own temperatures.  Power: the first chip of CPU_POWER_CHIPS that
+# reports a power attribute (hwmon's microjoules-per-microsecond, as the AMD cards' power1_average is: / 1e6 to
+# watts) - on Ryzen that is zenpower's SVI2 telemetry, on Intel coretemp's own.  No loaded chip reporting power
+# answers None and the Monitor's card says so.  The board's sensors: Gigabyte's WMI chip and the common Nuvoton
+# and ITE super I/O names, plus any NIC whose hwmon chip is named after a network interface.  All plain sysfs
+# attribute reads (no commands to drives), so every sample reads them.
+CPU_POWER_CHIPS = ("zenpower", "k10temp", "coretemp")
+MB_TEMP_CHIPS = frozenset(("gigabyte_wmi", "nct6792", "nct6793", "nct6795", "nct6796", "nct6797", "nct6798",
+                           "nct6115", "nct6116", "it87", "it8613", "it8628", "w83627", "w83742", "asb100"))
+
+
+def _hwmon_chip_dirs(root):
+    """[(chip name, its hwmon folder)] of every chip under a sysfs-like root (the name is a plain attribute, read
+    like _cpu_temp_hwmon reads it: older kernels keep a chip's files in a device/ subfolder)."""
+    hwmon = _cpu_sensor_dir(root, "hwmon")
+    if hwmon is None:
+        return []
+    try:
+        dirs = sorted(os.listdir(hwmon))
+    except OSError:
+        return []
+    out = []
+    for n in dirs:
+        for d in (os.path.join(hwmon, n), os.path.join(hwmon, n, "device")):
+            try:
+                with open(os.path.join(d, "name"), encoding="utf-8") as f:
+                    chip = f.read().strip()
+            except (OSError, TypeError):
+                continue
+            if chip:
+                out.append((chip, d))
+                break
+    return out
+
+
+def cpu_power(roots=None):
+    """The CPU's package power in W, or None when no loaded chip reports it: on Ryzen that is zenpower's SVI2
+    telemetry (nothing loaded that reports power, no reading - the Monitor's CPU power card says so), on Intel
+    coretemp's own power1_average."""
+    if roots is None:
+        roots = [SYSFS]
+        if CPU_SENSOR_ROOT and CPU_SENSOR_ROOT != SYSFS:
+            roots.insert(0, CPU_SENSOR_ROOT)
+    for root in roots:
+        chips = dict(_hwmon_chip_dirs(root))
+        for chip in CPU_POWER_CHIPS:
+            d = chips.get(chip)
+            if d is None:
+                continue
+            for attr in ("power1_average", "power1_input"):
+                try:
+                    with open(os.path.join(d, attr), encoding="utf-8") as f:
+                        p = int(f.read().strip())
+                except (OSError, ValueError, TypeError):
+                    continue
+                if p > 0:
+                    return p / 1e6
+    return None
+
+
+def _net_ifaces(root):
+    """The kernel's network interface names under a sysfs-like root (a hwmon chip named after one is that NIC's)."""
+    net = _cpu_sensor_dir(root, "net")
+    if net is None:
+        return set()
+    try:
+        return set(os.listdir(net))
+    except OSError:
+        return set()
+
+
+MB_WIN_EVERY_S = 15.0      # (an ACPI zone is a WMI query through PowerShell: read seconds apart, like the NVMe's)
+_mb_win_at = 0.0
+_mb_win_cached = None      # ([°C] of the last query's zones, or None when it found none)
+
+
+def _mb_temps_windows():
+    """[°C] of the ACPI thermal zones, from WMI (root\\wmi's MSAcpi_ThermalZoneTemperature: its CurrentTemperature
+    is deci-Kelvin).  A desktop board often exposes none - or one fixed, unchanging zone - and an ordinary user's
+    rights are refused: [] whenever there is nothing to read.  One PowerShell query, like _nvme_wmi_disks'."""
+    ps = shutil.which("powershell") or shutil.which("pwsh")
+    if ps is None:
+        return []
+    script = ("try { [Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+              " Get-CimInstance -Namespace root\\wmi -ClassName MSAcpi_ThermalZoneTemperature -ErrorAction Stop |"
+              " ForEach-Object { '{0}' -f $_.CurrentTemperature } } catch { }")
+    try:
+        p = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                           text=True, timeout=10.0, encoding="utf-8", errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return []
+    out = []
+    for line in (p.stdout or "").splitlines():
+        try:
+            k10 = int(line.strip())
+        except ValueError:
+            continue
+        c = k10 / 10.0 - 273.15
+        if -50.0 < c < 200.0:
+            out.append(c)
+    return out
+
+
+def board_sensors(roots=None):
+    """(motherboard, NIC) temperature readings, each None when the machine has none.  Linux reads the kernel's
+    hwmon: the motherboard's is the Gigabyte WMI chip's or a Nuvoton/ITE super I/O's (every sensor it reports,
+    °C); the NIC's is the hwmon chip named after a network interface (its PHY and MAC sensors, °C).  Windows has
+    no hwmon: the board's readings are its ACPI thermal zones when it exposes any and WMI lets them be read (the
+    query is throttled like the NVMe's), and Windows exposes no NIC temperature at all.  Desktop DDR4 sticks carry
+    no sensor of their own, so a RAM temperature is not among these on such hardware."""
+    if WINDOWS:
+        global _mb_win_at, _mb_win_cached
+        now = time.monotonic()
+        if now - _mb_win_at >= MB_WIN_EVERY_S:
+            _mb_win_at = now
+            temps = _mb_temps_windows()
+            _mb_win_cached = temps or None
+        return ({"chip": "acpi", "temps": _mb_win_cached} if _mb_win_cached else None), None
+    if roots is None:
+        roots = [SYSFS]
+        if CPU_SENSOR_ROOT and CPU_SENSOR_ROOT != SYSFS:
+            roots.insert(0, CPU_SENSOR_ROOT)
+    mb = nic = None
+    for root in roots:
+        chips = _hwmon_chip_dirs(root)
+        ifaces = _net_ifaces(root)
+        for chip, d in chips:
+            if chip in CPU_TEMP_CHIPS or chip in CPU_TEMP_FALLBACK or chip == NVME_HWMON_CHIP:
+                continue
+            try:
+                files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
+            except OSError:
+                continue
+            temps = []
+            for name in files:
+                try:
+                    with open(os.path.join(d, name), encoding="utf-8") as f:
+                        t = int(f.read().strip())
+                except (OSError, ValueError, TypeError):
+                    continue
+                if t > 0:
+                    temps.append(t / 1000.0)
+            if not temps:
+                continue
+            if mb is None and chip in MB_TEMP_CHIPS:
+                mb = {"chip": chip, "temps": temps}
+            elif nic is None and chip in ifaces:
+                nic = {"name": chip, "temps": temps}
+        if mb is not None and nic is not None:
+            break
+    return mb, nic
+
+
 # The NVMe drives' temperatures: a drive's temperature is a command to the drive (its SMART health log), so the
 # sampler reads it at most every NVME_EVERY_S seconds, not with the once-a-second readings - the notes above
 # cpu_temp: reads queued up in the kernel once ended a server minutes after SIGTERM (v1.1.82's CI).  Windows reads
@@ -2021,6 +2174,14 @@ class Telemetry:
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
         s["cpu_temp"] = cpu_temp()
+        s["cpu_power"] = cpu_power()
+        mb, nic = board_sensors()
+        s["mb_temp"] = max(mb["temps"]) if mb else None
+        s["mb_temps"] = mb["temps"] if mb else None
+        s["mb_chip"] = mb["chip"] if mb else None
+        s["nic_temp"] = max(nic["temps"]) if nic else None
+        s["nic_temps"] = nic["temps"] if nic else None
+        s["nic_name"] = nic["name"] if nic else None
         now = time.monotonic()
         if now - self._nvme_at >= self._nvme_every:
             self._nvme_at = now
@@ -2069,7 +2230,8 @@ class Telemetry:
             with self.lock:
                 self.now = s
                 for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
-                          "nvme_temp", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                          "nvme_temp", "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean",
+                          "cpu_power", "mb_temp", "nic_temp"):
                     v = s.get(k)
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
