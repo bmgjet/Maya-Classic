@@ -269,6 +269,7 @@ struct gen_req {
     bool                 has_ablate = false; // the request carried ablate=0|1
     convo_marks          marks;              // marks= tail= shared= (7.4)
     bool                 cold = false;       // cold=1: reuse off for this request (every prompt read from 0)
+    int32_t              slot = -1;          // slot=<n>: only conversation n (0-based) may take this request; -1: any
     std::vector<std::vector<int32_t>> starts;  // starts= (3.2): the answer opens with one of these
     draft_params         draft;              // the start's drafting with this request's keys over it
 
@@ -295,6 +296,7 @@ struct gen_req {
         has_ablate = false;
         marks      = convo_marks();
         cold       = false;
+        slot       = -1;
         starts.clear();
     }
 };
@@ -552,6 +554,11 @@ std::string parse_gen(const std::string & line, uint32_t n_vocab, int logprobs_m
                 return bad("0 or 1 is needed (1: every prompt read from 0)");
             }
             r.cold = v == 1;
+        } else if (k == "slot") {  // the one conversation that may take this request (--parallel), 0-based
+            if (!whole() || v < 0) {
+                return bad("a conversation number (0 up) is needed");
+            }
+            r.slot = i32();
         } else {
             // the drafting's keys (nc_draft.h); any other key is a later one or another engine's (3.2): ignored
             std::string e2;
@@ -946,7 +953,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     const bool        mtp_on       = !par_no_draft && opt.mtp;
     const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
-                         "logit_bias=1 starts=1 think_soft=1",
+                         "logit_bias=1 starts=1 think_soft=1 slot=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "nemochonk" : "none",
                          spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
@@ -1403,6 +1410,7 @@ struct serve_session::impl {
             l.flush();
         }) {
         const backend_info & bi = be.info();
+        dpol.set_repeatable(opt.repeatable);
         n_vocab                 = bi.n_vocab;
         n_ctx                   = context_of(be, opt);
         if (n_vocab == 0) {
@@ -1555,6 +1563,48 @@ struct serve_session::impl {
         }
         return " kv_used=" + num((double) (m.sequences + m.restore_points + kept) / (1u << 20), 3) +
                " kv_cap=" + num(kv_cap_mib(be, opt), 3);
+    }
+
+    // STAT's expert-tier keys for the Monitor UI (vram_hit, ram_fetch, disk, promo, vram_used/ram_used/gb).
+    std::string tier_stat(backend_counters & prev, int64_t & prev_gen, int64_t cur_gen,
+                          const backend_counters & base) const {
+        const backend_info & bi = be.info();
+        if (bi.experts_total == 0 || bi.name == "cpu") {
+            return {};
+        }
+        const backend_counters cur = be.counters();
+        const backend_memory   m   = be.memory();
+        uint64_t dh = cur.expert_hits     - prev.expert_hits;
+        uint64_t dl = cur.expert_lookups  - prev.expert_lookups;
+        uint64_t dr = cur.expert_ram_hits - prev.expert_ram_hits;
+        uint64_t ds = cur.expert_ssd_hits - prev.expert_ssd_hits;
+        uint64_t dp = cur.expert_promos   - prev.expert_promos;
+        int64_t  dg = cur_gen - prev_gen;
+        if (dl == 0) {
+            dh = cur.expert_hits     - base.expert_hits;
+            dl = cur.expert_lookups  - base.expert_lookups;
+            dr = cur.expert_ram_hits - base.expert_ram_hits;
+            ds = cur.expert_ssd_hits - base.expert_ssd_hits;
+            dp = cur.expert_promos   - base.expert_promos;
+            dg = cur_gen;
+        }
+        if (dl == 0 && cur.expert_lookups > 0) {
+            dh = cur.expert_hits;
+            dl = cur.expert_lookups;
+        }
+        prev     = cur;
+        prev_gen = cur_gen;
+        const double hit = (dl > 0) ? ((double) dh / (double) dl)
+                                    : (bi.experts_vram >= bi.experts_total ? 1.0 : 0.0);
+        const double denom = (double) std::max<int64_t>(1, dg);
+        const double gib   = (double) (1ull << 30);
+        return strf(" vram_hit=%s ram_fetch=%s disk=%s promo=%s vram_used=%llu ram_used=%llu vram_gb=%s ram_gb=%s disk_gb=%s",
+                    num(hit, 4).c_str(), num((double) dr / denom, 3).c_str(),
+                    num((double) ds / denom, 3).c_str(), num((double) dp / denom, 3).c_str(),
+                    (unsigned long long) bi.experts_vram, (unsigned long long) bi.experts_ram,
+                    num((double) m.experts_vram_bytes / gib, 2).c_str(),
+                    num((double) m.experts_ram_bytes / gib, 2).c_str(),
+                    num((double) m.experts_ssd_bytes / gib, 2).c_str());
     }
 
     void say(const std::string & s) {
@@ -1980,7 +2030,12 @@ struct serve_session::impl {
                             return st_on ? starts_mask(r, row) : row;
                         };
                     }
+                    const backend_counters stat_base = be.counters();
+                    backend_counters       stat_prev = stat_base;
+                    int64_t                stat_gen0 = 0;
+                    int64_t                stat_gen_cur = 0;
                     ds.wrote = [&](int32_t tok) {
+                        ++stat_gen_cur;
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
                             think_open = false;  // (6.2: think_end_also ends the reasoning, and its budget, too)
@@ -1995,7 +2050,9 @@ struct serve_session::impl {
                             st_written.push_back(tok);
                         }
                     };
-                    ds.stat_extra = [&]() { return kv_stat(); };
+                    ds.stat_extra = [&]() {
+                        return tier_stat(stat_prev, stat_gen0, stat_gen_cur, stat_base) + kv_stat();
+                    };
                     // the conversation state follows what the sequence holds; its written-token points need the
                     // sequence at their own length, so no round holds past one of them but at its end
                     ds.sync_every = opt.snapshot_written;
@@ -2111,12 +2168,16 @@ struct serve_session::impl {
 
     // The conversation to take a request: a free one whose state its prompt goes on from furthest, else the least
     // recently used (the same choice brings a conversation back to the state it left).
-    mslot * slot_for(const std::vector<int32_t> & ids) {
+    // pin >= 0 (the request's slot=<n>): only that conversation, when it is free. A caller that keeps its own
+    // conversations on one number each (a chat on 0, background work on 1) is never taken for another's by the prefix
+    // choice: a short shared prefix (the system prompt's start) would otherwise send an unrelated prompt to the
+    // conversation whose state it overwrites.
+    mslot * slot_for(const std::vector<int32_t> & ids, int32_t pin = -1) {
         mslot * best     = nullptr;
         size_t  best_pre = 0;
-        for (auto & sp : slots) {
-            mslot & s = *sp;
-            if (s.rid >= 0) {
+        for (size_t i = 0; i < slots.size(); ++i) {
+            mslot & s = *slots[i];
+            if (s.rid >= 0 || (pin >= 0 && (size_t) pin != i)) {
                 continue;
             }
             const std::vector<int32_t> & live = s.cv->live();
@@ -2389,8 +2450,11 @@ struct serve_session::impl {
         }
         if (opt.stat_every > 0 && s.n_gen % opt.stat_every == 0) {
             const double ms = ms_between(s.t_dec, clk::now());
+            backend_counters prev_c = s.c0;
+            int64_t          prev_g = 0;
             b += strf("STAT tok_s=%s ms_tok=%s", num(ms > 0.0 ? (double) s.n_gen * 1000.0 / ms : 0.0, 2).c_str(),
-                      num(ms / (double) s.n_gen, 3).c_str()) + kv_stat() + "\n";
+                      num(ms / (double) s.n_gen, 3).c_str()) +
+                 tier_stat(prev_c, prev_g, s.n_gen, s.c0) + kv_stat() + "\n";
         }
         emit(b);
         if (s.end_mask[(size_t) tok]) {
@@ -2518,9 +2582,15 @@ struct serve_session::impl {
             emit(strf("ERR %lld %s\n", (long long) rid, msg.c_str()));
             return;
         }
-        mslot * sp = slot_for(tmp.ids);
+        if (tmp.slot >= n_par) {
+            refuse_rid(rid, strf("slot=%d: this engine has %d conversations (0..%d)", (int) tmp.slot, n_par, n_par - 1),
+                       tmp.n_ids);
+            return;
+        }
+        mslot * sp = slot_for(tmp.ids, tmp.slot);
         if (sp == nullptr) {
-            refuse_rid(rid, strf("all %d conversation states are busy", n_par), tmp.n_ids);
+            refuse_rid(rid, tmp.slot >= 0 ? strf("conversation state %d is busy", (int) tmp.slot)
+                                          : strf("all %d conversation states are busy", n_par), tmp.n_ids);
             return;
         }
         mslot & s = *sp;
@@ -2675,6 +2745,9 @@ int serve_session::run() {
     }
     std::string s;
     for (const std::string & l : serve_info_lines(P.be, P.opt)) {
+        s += l + "\n";
+    }
+    for (const std::string & l : P.be.vram_report(P.n_ctx)) {
         s += l + "\n";
     }
     s += serve_ready_line(P.be, P.opt) + "\n";

@@ -1351,6 +1351,8 @@ class StrataEngine:
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
+        self.stat = None                 # latest STAT line (cleared on reload/restart so Monitor tiers never go stale)
+        self.stat_history = collections.deque(maxlen=120)
         try:                             # a ready-made engine's BUILD.json says its version
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
@@ -2161,6 +2163,9 @@ class StrataEngine:
         self.progress = None
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + f" rid={rid}"
+        slot = (sampling or {}).get("id_slot")           # llama.cpp's id_slot: this conversation only (GEN slot=<n>)
+        if isinstance(slot, int) and not isinstance(slot, bool) and slot >= 0:
+            keys += f" slot={slot}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         done = False
         try:
@@ -2990,6 +2995,14 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table), under BOTH names: env_in left the config with the
     # older MAYA_ one, and some of the engines' settings are read by their MAYA_ name alone (issue #686)
     maya_names.export_env(env, cfg.get("env"))
+    # Intel Arc SYCL on Linux/WSL2: enable Level Zero immediate command lists by default when the user has not set
+    # them (neither in the shell environment nor in cfg["env"]). Windows is left untouched.
+    _sycl_args = cfg.get("args") or []
+    _is_sycl = (cfg.get("backend") in ("intel", "sycl") or
+                ("--backend" in _sycl_args[:-1] and _sycl_args[_sycl_args.index("--backend") + 1] == "sycl"))
+    if _is_sycl and sys.platform.startswith("linux"):
+        env.setdefault("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "1")
+        env.setdefault("SYCL_PI_LEVEL_ZERO_USE_IMMEDIATE_COMMANDLISTS", "1")
     # DeepSeek's fast prompt reading (the config's "fast_prefill", the Models page's switch, --fast-prefill on|off):
     # the long prompt's skip as a per-layer cone in maya-ds4 (DS4_YOCO_CONE).  Opt-in - the same sums, but a kernel's
     # choice goes by its row count, so the bits (and an answer) can shift slightly; a config without it: the engine's
@@ -3399,8 +3412,8 @@ def speculation_modes(info: dict, dspark=None, lookup=None) -> list:
             return float(v) > 0
         except (TypeError, ValueError):
             return False
-    if info.get("engine_kind") in ("ling", "nemochonk") and "spec" in info:
-        # (maya-ling / maya-nemochonk INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
+    if info.get("engine_kind") in ("ling", "nemochonk", "qwen4moe") and "spec" in info:
+        # (maya-ling / maya-nemochonk / maya-qwen4moe INFO spec=: what its start decided - mtp+lookup, mtp, lookup or off/none;
         #  mtp= alone only says whether the draft block is loaded)
         return [{"mtp": "MTP", "lookup": "Lookup"}[p] for p in str(info["spec"]).split("+") if p in ("mtp", "lookup")]
     modes = []
@@ -3660,6 +3673,22 @@ class Service:
         if n is not None and not (isinstance(top, int) and top >= n):
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
+        # id_slot (llama.cpp's): pin the request to one conversation (GEN slot=<n>); only engines that advertise
+        # INFO slot=1 honour it - others would silently ignore it
+        slot = req.get("id_slot")
+        if slot is not None:
+            if isinstance(slot, bool) or not isinstance(slot, int) or slot < -1:
+                raise ValueError("id_slot: an integer >= 0 (or -1 for auto) is needed")
+            if slot >= 0:
+                info = getattr(self.engine, "info", None) or {}
+                if info.get("slot") != 1:
+                    eng = info.get("engine_kind") or info.get("engine") or "this engine"
+                    raise ValueError(f"id_slot is not supported by {eng}")
+                n_slots = getattr(self.engine, "multi", 0) or 1
+                if slot >= n_slots:
+                    raise ValueError(
+                        f"id_slot={slot} is out of range (this engine has {n_slots} "
+                        f"conversation{'s' if n_slots != 1 else ''}: 0..{n_slots - 1})")
 
     def _is_deepseek_1214(self) -> bool:
         """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
@@ -6591,10 +6620,15 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
 
 
 # ------------------------------------------------------------------------------------------------ MCP tool loop
+MCP_LIMIT_NOTE = ("Not run: this answer has used its {n} rounds of tool calls. Answer the user now from the earlier "
+                  "results, and say what is still unknown.")
+
+
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
-    the call and its result to the conversation and lets the model continue - up to `max_rounds` times.  Yields what
+    the call and its result to the conversation and lets the model continue - up to `max_rounds` times, then once more
+    with MCP_LIMIT_NOTE as the result of the calls it still wrote, so the turn ends in an answer.  Yields what
     Service.run yields (text, thinking, the request's own tool calls) plus ("mcp", {...}) for the tool activity, and
     one ("done", ...) at the very end with the output tokens of every round.
 
@@ -6602,7 +6636,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
     max_rounds = int(hub.settings["max_rounds"])
-    total, rounds, done = 0, 0, None
+    total, rounds, done, final = 0, 0, None, False
     messages = list(messages)
     while True:
         text, reasoning, calls, own_calls = [], [], [], 0
@@ -6627,17 +6661,22 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield kind, x
         total += done["completion_tokens"]
         run_them = calls and not own_calls and done["finish"] == "stop" and not cancel.is_set()
-        if run_them and rounds >= max_rounds:
+        capped = run_them and rounds >= max_rounds
+        if capped and not final:
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
-            run_them = False
-        if not run_them:
+        if not run_them or capped:
             for c in calls:                              # announced, never run: close them in the client's view
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
                               "chars": 0, "truncated": False, "ms": 0}
-            break
+            if not capped or final:
+                break
+            # At the limit the model still wants tools: its calls get a note in place of a result and it writes one
+            # more answer from what it has (the same tools stay in the prompt, so the cached prefix is reused).
+            # Calls in that last answer are not run.
+            final = True
         rounds += 1
-        results = []
-        for c in calls:
+        results = [MCP_LIMIT_NOTE.format(n=max_rounds)] * len(calls) if final else []
+        for c in [] if final else calls:
             s, tool = hub.routes().get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}

@@ -231,6 +231,9 @@ class draft_policy {
 
     draft_policy();
 
+    void set_repeatable(bool on);
+    bool repeatable() const { return repeatable_; }
+
     void set_context(int64_t pos);
 
     // Measured verify forward time (ms) for `rows` tokens (1..kMaxT), monotone-floored.
@@ -270,8 +273,9 @@ class draft_policy {
     bool       unsure(int rows) const;
     double     sample_cap(int rows) const;
 
-    int    band_   = 0;
-    double rounds_ = 0.0;
+    int    band_       = 0;
+    double rounds_     = 0.0;
+    bool   repeatable_ = false;
 
     // Per context band: verify_ms(T) EMA, observation weight, and last-measured round.
     double cost_[kBands][kMaxT + 1]   = {};
@@ -468,6 +472,7 @@ class spec_decoder {
     logprob_out                     lp_;
     std::string                     buf_;
     draft_stats                     st_;
+    uint64_t                        stat_kept_ = 0, stat_offered_ = 0;
     uint64_t                        stat_rounds0_ = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
