@@ -3599,6 +3599,14 @@ class Service:
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
+        # About and updates: the user's "stop checking" choice (update-settings.json) survives restarts - it sets the
+        # env switch the Updater reads, before the Updater exists
+        try:
+            with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "update-settings.json"), encoding="utf-8") as f:
+                if not json.load(f).get("check_updates", True):
+                    os.environ["MAYA_UPDATE_CHECK"] = "0"
+        except (OSError, ValueError):
+            pass
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
         # (GLM-5.3 has no <|im_end|>) encodes to its TEXT pieces, whose ids occur inside ordinary answers -
@@ -8264,6 +8272,38 @@ def make_handler(svc: Service):
                         self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                         return
                     self._json(200, out)
+                    return
+                if path == "/api/power/reset":
+                    # Power & cost's "Start over from 0": the app's own page only
+                    self._body()
+                    if not self._own_page("the power totals can be reset"):
+                        return
+                    tel = getattr(svc, "telemetry", None)
+                    if tel is None or not hasattr(tel, "reset_counters"):
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "nothing is counted here"}})
+                        return
+                    tel.reset_counters()
+                    self._json(200, {"ok": True})
+                    return
+                if path == "/api/update-settings":
+                    # About and updates: the "stop checking for updates" choice - update-settings.json plus the env
+                    # switch the Updater reads, applied at once and kept across restarts
+                    body = self._body()
+                    if not self._own_page("the update checks can be switched"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict) or "check_updates" not in req:
+                            raise ValueError("a JSON object with check_updates was expected")
+                        on = bool(req["check_updates"])
+                        p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "update-settings.json")
+                        with open(p, "w", encoding="utf-8") as f:
+                            json.dump({"check_updates": on}, f, indent=1)
+                        os.environ["MAYA_UPDATE_CHECK"] = "1" if on else "0"
+                    except (TypeError, ValueError, OSError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"check_updates": on})
                     return
                 if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
                     self._models(path.rsplit("/", 1)[1])

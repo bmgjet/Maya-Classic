@@ -483,7 +483,11 @@ const SupportLine = () => html`<p class="set-support"><span>I build Maya because
   title="Sponsor Maya on GitHub">supporting me</a>. Every little bit helps keep the project alive and growing. ❤️</span></p>`;
 function UpdateCard() {
   const u = S.update, w = S.updateWatch;
-  if (!w && (!u || !u.enabled)) return null;
+  if (!w && u && u.enabled === false) {   // (the user stopped the checks: the card stays so the state is visible - the box in About turns them back on)
+    return html`<div class="update" aria-live="polite"><${Icon} name="info"/>
+      <span class="update__text"><b>Update checks are off</b><span>Maya does not ask GitHub for a newer release. The box below turns the checks back on.</span></span></div>`;
+  }
+  if (!w && !u) return null;
   const latest = (u && u.latest) || {}, state = u && u.state;
   const when = u && u.checked ? new Date(u.checked * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"}) : "";
   const safeUrl = latest.url && /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/tag\/v?\d+\.\d+\.\d+$/i.test(latest.url)
@@ -628,8 +632,22 @@ function About() {
     if (log != null) { setLog(null); return; }
     try { setLog(await fetchReport()); } catch (e) { toast("error", "No report", e.message, 5000); }
   };
+  // the box that stops the checks: the setting survives restarts (update-settings.json), and turning it back on checks at once
+  const u = S.update, checksOn = !u || u.enabled !== false;
+  const setChecks = async (on) => {
+    try {
+      await api("api/update-settings", {method: "POST", body: {check_updates: on}});
+      await loadUpdate(true);
+      toast("success", on ? "Update checks are on" : "Update checks stopped",
+        on ? "Maya asks GitHub for a newer release again." : "Maya will not check for updates until you turn this back on.", 6000);
+    } catch (e) { toast("error", "Not saved", e.message, 6000); }
+  };
   return html`<${Head} title="About and updates"/>
     <${UpdateCard}/>
+    <${Group}><${Row} label="Stop checking for updates"
+      sub=${checksOn ? "Maya asks GitHub for a newer release, at most every six hours; the card above shows what it found."
+                     : "Maya does not check for a newer release. Turn the box back on to check again."}>
+      <input type="checkbox" checked=${!checksOn} onChange=${(e) => setChecks(!e.target.checked)} aria-label="Stop checking for updates"/></Row></Group>
     <${SupportLine}/>
     <${Group} cap="This server"><dl class="facts">${facts().map(([k, v]) => html`<div class="facts__row"><dt>${k}</dt><dd>${v}</dd></div>`)}</dl><//>
     <${Group}>
@@ -770,6 +788,11 @@ function PowerCost() {
     } catch (e) { toast("error", "Not saved", e.message, 8000); }
     finally { setBusy(false); }
   };
+  const resetCounters = async () => {
+    if (!await confirmDialog("Start over from 0?", "<p>The energy and the cost the power cards remember go back to zero, here and on disk. The rate, the currency and the baseline stay. This cannot be undone.</p>", "Start over", true)) return;
+    try { await api("api/power/reset", {method: "POST", body: {}}); toast("success", "Started over", "The power cards count from 0 again."); }
+    catch (e) { toast("error", "Not reset", e.message, 6000); }
+  };
   if (!P) return html`<${Head} title="Power & cost" intro=${intro}/>`;
   return html`<${Head} title="Power & cost" intro=${intro}/>
     <div class="set-block">
@@ -795,6 +818,8 @@ function PowerCost() {
       ${rBad ? html`<span class="set-row__sub" role="alert">The rate must be a number from 0 to 10.</span>` : null}
       ${bBad ? html`<span class="set-row__sub" role="alert">The baseline must be a number from 0 to 500.</span>` : null}
     </div>
+    <${Group}><${Row} label="Start over from 0" sub="The energy (Wh) and the cost the Monitor's power cards remember, here and on disk. The rate, the currency and the baseline stay.">
+      <button type="button" class="btn btn--danger" onClick=${resetCounters}>Start over</button><//><//>
     <p class="card__note">The totals remember across restarts: the energy in watt-hours, the cost at the rate above. The disk card counts what the drives have read since this boot.</p>`;
 }
 

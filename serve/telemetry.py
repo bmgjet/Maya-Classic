@@ -2394,6 +2394,13 @@ class Telemetry:
         self._stopped.set()
         self._wake.set()
 
+    def reset_counters(self) -> None:
+        """The user's "Start over from 0" for the power cards (Settings > Power & cost): the remembered energy and
+        its date go back to zero, on the spot and on disk; the next reading starts the total again."""
+        self._energy_wh = 0.0
+        self._energy_since = None
+        self._save_counters()
+
     def _save_counters(self) -> None:
         """The remembered energy to its file (power-counters.json), atomically: a restart picks the total up again."""
         try:

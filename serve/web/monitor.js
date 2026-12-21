@@ -751,7 +751,7 @@ function Hardware({m, gpuEach}) {
          ["CPU + GPU" + (hw.power_baseline_w ? ` + ${fmt(hw.power_baseline_w, 0)} W baseline` : ""),
           hw.energy_since ? `since ${new Date(hw.energy_since * 1000).toLocaleDateString([], {month: "short", day: "numeric"})}` : ""].filter(Boolean).join(" · ")],
     cost: hw.power_cost == null ? [null, "", hw.power_rate == null ? "no rate yet - Settings › Power & cost" : ""]
-      : [fmt(hw.power_cost, 2), hw.power_currency || "$", `at ${hw.power_currency || "$"}${fmt(hw.power_rate)} per kWh`],
+      : [fmt(hw.power_cost, 2), hw.power_currency || "$", `at ${hw.power_currency || "$"}${fmt(hw.power_rate, 2)} per kWh`],
   };
   for (const x of mbCards) {
     const i = +x.key.slice(2);

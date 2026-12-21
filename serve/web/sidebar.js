@@ -28,7 +28,8 @@ export function status(plain = false) {
   }
   if (live.state === "generating") {
     const many = live.active > 1 && !plain ? ` · ${live.active} at once` : "";   // (--parallel: answers written together)
-    return {tone: "accent", text: (live.tok_s && !plain ? `Writing · ${fmt(live.tok_s, 1)} tok/s` : "Writing") + many};
+    const word = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Writing";   // (the Right now card's own phase words: Thinking, Answering, ...)
+    return {tone: "accent", text: (live.tok_s && !plain ? `${word} · ${fmt(live.tok_s, 1)} tok/s` : word) + many};
   }
   return {tone: "muted", text: ["Idle", plain ? "" : ctx].filter(Boolean).join(" · ")};
 }
