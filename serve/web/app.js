@@ -14,6 +14,7 @@ import {loadTurbo} from "./turbo.js";
 import {SettingsDialog} from "./settings.js";
 import {MonitorPage} from "./monitor.js";
 import {ModelsPage} from "./models.js";
+import {ProfilerPage} from "./profiler.js";
 
 applyTheme();
 applyScheme();
@@ -22,11 +23,11 @@ function App() {
   useStore();
   const phone = isPhone();
   useEffect(() => {
-    // the address follows the view: #monitor, #models, #settings (an old #about opens Settings' About)
-    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.settings ? "#settings" : "";
+    // the address follows the view: #monitor, #models, #profiler, #settings (an old #about opens Settings' About)
+    const want = S.view === "monitor" ? "#monitor" : S.view === "models" ? "#models" : S.view === "profiler" ? "#profiler" : S.settings ? "#settings" : "";
     if (location.hash !== want) history.replaceState(null, "", want || location.pathname + location.search);
   });
-  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : html`<${ChatPage}/>`;
+  const page = S.view === "monitor" ? html`<${MonitorPage}/>` : S.view === "models" ? html`<${ModelsPage}/>` : S.view === "profiler" ? html`<${ProfilerPage}/>` : html`<${ChatPage}/>`;
   return html`<div class=${`shell${S.sideOpen && !phone ? "" : " shell--closed"}`}>
     ${phone ? html`<${PhonePush} page=${page}/>` : S.sideOpen ? html`<${Sidebar}/>` : null}
     ${phone ? null : page}
@@ -96,12 +97,12 @@ document.addEventListener("keydown", (e) => {
 let wasPhone = isPhone();
 addEventListener("resize", () => { if (isPhone() !== wasPhone) { wasPhone = isPhone(); S.drawer = false; S.savedSheet = false; emit(); } });
 
-// the address: #monitor, #models, #settings, #about
+// the address: #monitor, #models, #profiler, #settings, #about
 function route() {
   const h = location.hash.slice(1);
-  if (h === "monitor" || h === "models") showView(h);
-  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
-  else if (!h && (S.view === "monitor" || S.view === "models")) showView("chat");
+  if (h === "monitor" || h === "models" || h === "profiler") showView(h);
+  else if (h === "settings" || h === "about") { S.view = S.view === "monitor" || S.view === "models" || S.view === "profiler" ? S.view : "chat"; openSettings(h === "about" ? "about" : "general"); }
+  else if (!h && (S.view === "monitor" || S.view === "models" || S.view === "profiler")) showView("chat");
 }
 addEventListener("hashchange", route);
 

@@ -1395,6 +1395,8 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.profiler_ok = None          # the engine's last PROFILE-OK line (the expert profiler's control answers)
+        self._prof_ok = threading.Event()
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -1496,6 +1498,24 @@ class StrataEngine:
         self.ended = True
         wait_gpu_release(self.proc.pid)
 
+    def profiler_command(self, cmd: str, timeout: float = 8.0):
+        """Send the engine's expert-profiler control line (PROFILE-SET 0|1 / PROFILE-CLEAR) and wait for its
+        PROFILE-OK. The engine applies control lines between requests, so while a generation runs the answer
+        can come later: (answered, line) - answered False means queued (or the engine is gone), not refused."""
+        proc = self.proc
+        if proc is None or proc.poll() is not None:
+            return False, None
+        self._prof_ok.clear()
+        self.profiler_ok = None
+        try:
+            proc.stdin.write(cmd + "\n")
+            proc.stdin.flush()
+        except OSError:
+            return False, None
+        if not self._prof_ok.wait(timeout):
+            return False, None
+        return True, self.profiler_ok
+
     def _pump(self, proc=None, lines=None):
         # This start's process and line queue: a later start (restart) has its own.  An engine's output can close
         # well after a new one started - GLM's link mode: the AMD GPU's helper program shares the lead's output and
@@ -1519,6 +1539,10 @@ class StrataEngine:
                 self.ended = True
                 continue
             if self.multi and self._route(line):
+                continue
+            if line.startswith("PROFILE-OK"):   # the expert profiler's control answer: not a request's line
+                self.profiler_ok = line.strip()
+                self._prof_ok.set()
                 continue
             lines.put(line)
         if proc is not self.proc:                       # an engine already replaced: the running one is not ended
@@ -7407,6 +7431,15 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _attachment(self, code, filename: str, text: str, ctype: str):
+            body = text.encode()
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def _llamacpp_model(self, op: str):
             """llama.cpp's /models/load and /models/unload: Open WebUI's Models page (load / switch)."""
             if not getattr(svc, "model_management", False):
@@ -8066,6 +8099,16 @@ def make_handler(svc: Service):
                             self._json(200, json.load(f))
                     except (OSError, ValueError):
                         self._json(200, {})
+            elif path in ("/api/profiler/status", "/api/profiler/stats", "/api/profiler/heatmap",
+                          "/api/profiler/export") or path.startswith("/api/profiler/expert"):
+                # Expert Profiler: the engine's accumulated routing statistics (serve/profiler.py reads the file)
+                if self._authorized():
+                    from serve import profiler
+                    code, kind, payload = profiler.http_get(svc, path, parse_qs(urlsplit(self.path).query))
+                    if kind == "file":
+                        self._attachment(code, payload[0], payload[1], payload[2])
+                    else:
+                        self._json(code, payload)
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():
@@ -8330,6 +8373,39 @@ def make_handler(svc: Service):
                     svc.savings.usage_reset()
                     q = parse_qs(urlsplit(self.path).query)
                     self._json(200, svc.savings.usage(q.get("period", ["today"])[0]))
+                    return
+                if path == "/api/profiler/enable":
+                    # Expert Profiler on/off: the engine applies it between requests and saves at once
+                    body = self._body()
+                    if not self._own_page("the expert profiler can be switched"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict) or "enabled" not in req:
+                            raise ValueError("a JSON object with enabled was expected")
+                        on = bool(req["enabled"])
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    eng = getattr(svc, "engine", None)
+                    if eng is None:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "no engine is running"}})
+                        return
+                    answered, line = eng.profiler_command(f"PROFILE-SET {'1' if on else '0'}")
+                    self._json(200, {"sent": answered, "enabled": on, "engine_said": line})
+                    return
+                if path == "/api/profiler/clear":
+                    # Expert Profiler's "Clear profile": the engine resets its counters between requests and saves
+                    # at once; the model and its weights are untouched
+                    self._body()
+                    if not self._own_page("the expert profile can be cleared"):
+                        return
+                    eng = getattr(svc, "engine", None)
+                    if eng is None:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": "no engine is running"}})
+                        return
+                    answered, line = eng.profiler_command("PROFILE-CLEAR")
+                    self._json(200, {"sent": answered, "cleared": answered, "engine_said": line})
                     return
                 if path == "/api/savings/prices":
                     # Settings > Savings: a model's API prices ({"model", "price": {input, cached, output} or null:

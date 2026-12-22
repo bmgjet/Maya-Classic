@@ -2132,7 +2132,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     while (!multi) {   // one conversation: a request at a time
         end_if_broken();   // (the last request's DONE is out, on every path that ended it)
         g_busy.store(false);   // (waiting for a request: no watchdog)
-        if (!in.next(line) || line == "QUIT") break;
+        if (!in.next(line) || line == "QUIT") { m.profiler_save(); break; }
+        if (line.rfind("PROFILE", 0) == 0) {   // (the expert profiler's control: applied between requests, answered at once)
+            if (line.rfind("PROFILE-SET ", 0) == 0) {
+                m.profiler_set(line.size() > 12 && line[12] == '1');
+                std::printf("PROFILE-OK enabled=%d\n", m.profiler_enabled() ? 1 : 0);
+            } else if (line == "PROFILE-CLEAR") {
+                m.profiler_clear();
+                std::printf("PROFILE-OK cleared=1\n");
+            } else {
+                std::printf("ERR expected: PROFILE-SET 0|1 or PROFILE-CLEAR\n");
+            }
+            std::fflush(stdout);
+            continue;
+        }
         static const bool turn_trace = std::getenv("DS4_TURN_TRACE") != nullptr;   // (one line a request: this clock's times)
         const double tr_got = now_ms();
         double tr_first = 0;
@@ -2153,6 +2166,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         const double tr_parsed = now_ms();
         m.begin_request();   // (DISK_SKIP_AUTO: between requests only)
+        m.profiler_request_started();
         if (round_log().f != nullptr) round_log().tag = "r" + std::to_string(++log_req);   // (DS4_ROUND_LOG)
         // a request's own seed: its draws from the start of its stream, so the same seed gives the same answer (the
         // counter ran on across requests: a seed was not reproducible); without one the stream runs on as before
@@ -2324,6 +2338,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (dc != nullptr && d_off > 0)
             std::fprintf(stderr, "maya ds4 serve: draft cost (DS4_DRAFT_COST), ms a round by its rows: %s\n", dc->text().c_str());
         prof_line(s_dec, s);   // DS4_PROF: this request's decode (the CLI's line, a request at a time)
+        m.profiler_request((long long) r.ids.size(), (long long) produced);
         m.save_profile();
     }
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>).  GEN lines carry rid=<id>, and every
@@ -3220,6 +3235,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 busy_t1 = 0;
             }
             if (quit) {
+                m.profiler_save();
                 eng.stop();
                 return;
             }
@@ -3244,6 +3260,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 reap(true);
                 waiting.push_back(ln);
                 admit_waiting();
+            } else if (ln.rfind("PROFILE", 0) == 0) {
+                if (ln.rfind("PROFILE-SET ", 0) == 0) {
+                    m.profiler_set(ln.size() > 12 && ln[12] == '1');
+                    std::printf("PROFILE-OK enabled=%d\n", m.profiler_enabled() ? 1 : 0);
+                } else if (ln == "PROFILE-CLEAR") {
+                    m.profiler_clear();
+                    std::printf("PROFILE-OK cleared=1\n");
+                } else {
+                    std::printf("ERR expected: PROFILE-SET 0|1 or PROFILE-CLEAR\n");
+                }
+                std::fflush(stdout);
             } else {
                 std::printf("ERR unsupported command '%s' (GEN, GENI, STOP and QUIT)\n",
                             ln.substr(0, ln.find(' ')).c_str());

@@ -93,6 +93,8 @@
 #include <condition_variable>
 #include <deque>
 #include <atomic>
+#include <ctime>
+#include <mutex>
 #include <chrono>
 #include <cctype>
 #include <climits>
@@ -2444,6 +2446,27 @@ struct Model::Impl {
     // ... as loaded (--no-expert-cache: what the flow's early reads go by, so a prompt is streamed and summed in the
     // same order whatever this process answered before)
     std::vector<uint32_t> prof_load;
+    // ---- the expert profiler: per-layer per-expert routing statistics for pruning analysis outside Maya. Counted
+    // where the engine's own profile counts - the flow path's bounds and the host-routed path's picks, so the same
+    // routings and no double counting - trunk layers only (a drafter's layers never mix in), no prompts or content
+    // stored. Saved to <pack>/expert-stats.bin and read back at a start, so a profile accumulates across restarts.
+    // Bookkeeping only: routing, placement, sampling and output are untouched.
+    struct ProfExpert {
+        uint64_t act = 0, pref = 0, gen = 0;       // activations, split by phase
+        double wsum = 0.0, wmax = 0.0, wmin = 0.0; // router weights of the picks (the host-routed path carries them
+                                                   // to the host; the flow path's stay on the device, so prefill
+                                                   // contributes counts only)
+        uint64_t last = 0;                          // epoch seconds of the last activation; 0: never
+    };
+    std::vector<ProfExpert> pstats;       // [g.nl][g.n_exp] - the trunk's routed experts, original indices
+    std::atomic<bool> xprof_on{false};    // collecting? (MAYA_DS4_PROFILER=1 at start, or PROFILE-SET while serving)
+    std::atomic<int> prof_phase{0};       // 0: prefill, 1: decode - set by feed*/step, read by the taps
+    mutable std::mutex xprof_mu;          // the taps and the saves; held for short bursts, never across a device call
+    mutable uint64_t prof_updated = 0, prof_last_save = 0;
+    uint64_t prof_started = 0;
+    uint64_t prof_tokens = 0, prof_prefill = 0, prof_gen = 0, prof_requests = 0;
+    std::string prof_path;
+    double prof_save_s = 300.0;           // DS4_PROFILER_SAVE_S: the periodic save's spacing
     Stats st;
     int cur_topk_n[kWin] = {}, cur_cand_n[kWin] = {};   // what the latest indexer / candidate source left, per query
                                                         // (plan_window's: the windows' plans are made in order)
@@ -7237,6 +7260,7 @@ struct Model::Impl {
             }
         }
         prof_load = prof;
+        prof_init();
 
         // --parallel: the other conversations' rings, partial groups and KV (before the experts: they take what is left)
         if (!alloc_seqs(err)) return false;
@@ -22054,6 +22078,8 @@ struct Model::Impl {
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                const bool ptap = xprof_on.load(std::memory_order_relaxed);
+                const uint64_t pnow = ptap ? (uint64_t) time(nullptr) : 0;
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     bool force_keep[kPicks] = {};
@@ -22082,6 +22108,9 @@ struct Model::Impl {
                         if (e < 0 || e >= l.n_exp) continue;
                         ++pr[e];
                         l.heat[(size_t) e] += 1.0f;
+                        if (ptap) prof_tap(li, e, 1, r.w[t][i], true, pnow);   // (the expert profiler: this worker
+                        // routes the windows - a prompt's and a decode step's - so it carries the counts AND the
+                        // router weights; the flow path's stay on the device, counts only)
                         if (fl != nullptr) {
                             ++st.ahead_picks;
                             st.ahead_hit_k += fl[e] & 1;
@@ -27618,9 +27647,13 @@ struct Model::Impl {
         }
         if (mi == 0) {   // the profile (the CPU lane's experts: by the plan's order)
             uint32_t* pr = prof.data() + (size_t) l.il * g.n_exp;
+            const bool ptap = xprof_on.load(std::memory_order_relaxed);
+            const uint64_t pnow = ptap ? (uint64_t) time(nullptr) : 0;
             for (int e = 0; e < l.n_exp; ++e) {
                 const int v = L0.vs_pin[e];
-                pr[e] += (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
+                const uint32_t d = (uint32_t) (b[(size_t) v + 1] - b[(size_t) v]);
+                pr[e] += d;
+                if (ptap && d != 0) prof_tap(l.il, e, d, 0.0, false, pnow);
             }
             st.experts += (int64_t) T * l.k_exp;
             if (c.flow && wp.k + 1 == (int) c.fl_T.size()) {   // (a run's last chunk: its last rows' picks, warm_after)
@@ -35461,6 +35494,8 @@ struct Model::Impl {
         std::vector<Ent> ents;
         std::vector<std::pair<int, float>> cpu_rows;   // slot -> (token, weight)
         std::vector<std::vector<std::pair<int, int>>> per((size_t) l.n_exp);   // expert -> (token, pick)
+        const bool ptap = xprof_on.load(std::memory_order_relaxed);
+        const uint64_t pnow = ptap ? (uint64_t) time(nullptr) : 0;
         for (int t = 0; t < T; ++t) {
             cm.n[t] = 0;
             cm.cpu[t] = 0;
@@ -35472,6 +35507,7 @@ struct Model::Impl {
                 }
                 ++pr[e];
                 l.heat[(size_t) e] += 1.0f;
+                if (ptap) prof_tap(l.il, e, 1, h_w[t * kPicks + i], true, pnow);
                 if (l.slot[(size_t) e] < 0) l.cpu_hits.push_back(e);
                 if (held_out(l, e)) ++st.lend_picks;   // (its slot under a prompt's kept room)
                 per[(size_t) e].push_back({t, i});
@@ -36447,7 +36483,167 @@ struct Model::Impl {
                cudaStreamSynchronize(d.st) == cudaSuccess;
     }
 
+    // ---- the expert profiler ----
+    // Format (little-endian, as x86 stores it): magic "MAYAXP01", u32 version(1), u32 n_layers, u32 n_experts,
+    // u32 k_exp, u32 enabled, u64 started_at, updated_at, total_tokens, prefill_tokens, gen_tokens, requests,
+    // u32 n_mtp_excluded (the drafter's layers, never counted), u32 pack_len + the pack path, then n_layers x
+    // n_experts records in [layer][expert] order (the model's original indices): u64 activations, u64
+    // prefill_activations, u64 gen_activations, f64 weight_sum, f64 weight_max, f64 weight_min, u64 last_activated.
+    void prof_init() {
+        prof_path = o.pack + "/expert-stats.bin";
+        const char* sv = std::getenv("DS4_PROFILER_SAVE_S");
+        if (sv != nullptr && std::atof(sv) >= 5.0) prof_save_s = std::atof(sv);
+        pstats.assign((size_t) g.nl * g.n_exp, ProfExpert{});
+        const bool loaded = prof_load_stats();
+        if (std::getenv("MAYA_DS4_PROFILER") != nullptr && std::atoi(std::getenv("MAYA_DS4_PROFILER")) != 0)
+            xprof_on.store(true);
+        if (xprof_on.load(std::memory_order_relaxed)) {
+            if (prof_started == 0) prof_started = (uint64_t) time(nullptr);
+            std::fprintf(stderr, "ds4: expert profiler on: %d layers x %d experts -> %s, saved every %.0f s%s\n",
+                         g.nl, g.n_exp, prof_path.c_str(), prof_save_s,
+                         loaded ? " (the previous run's numbers loaded)" : "");
+            prof_save();   // (the file exists from the start: the page reads it right away)
+        } else if (loaded) {
+            std::fprintf(stderr, "ds4: %s exists but the profiler is off (MAYA_DS4_PROFILER=1 or PROFILE-SET 1)\n",
+                         prof_path.c_str());
+        }
+    }
+    bool prof_load_stats() {
+        std::FILE* f = std::fopen(prof_path.c_str(), "rb");
+        if (f == nullptr) return false;
+        char magic[8];
+        uint32_t ver = 0, nl = 0, ne = 0, kexp = 0, on = 0, nmtp = 0, plen = 0;
+        uint64_t started = 0, updated = 0, toks = 0, pref = 0, gen = 0, reqs = 0;
+        bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "MAYAXP01", 8) == 0
+               && std::fread(&ver, 4, 1, f) == 1 && ver == 1
+               && std::fread(&nl, 4, 1, f) == 1 && std::fread(&ne, 4, 1, f) == 1
+               && std::fread(&kexp, 4, 1, f) == 1 && std::fread(&on, 4, 1, f) == 1
+               && std::fread(&started, 8, 1, f) == 1 && std::fread(&updated, 8, 1, f) == 1
+               && std::fread(&toks, 8, 1, f) == 1 && std::fread(&pref, 8, 1, f) == 1
+               && std::fread(&gen, 8, 1, f) == 1 && std::fread(&reqs, 8, 1, f) == 1
+               && std::fread(&nmtp, 4, 1, f) == 1 && std::fread(&plen, 4, 1, f) == 1 && plen < 4096;
+        std::string pack(plen, '\0');
+        if (plen > 0) ok = std::fread(&pack[0], 1, plen, f) == plen;
+        // never two models' or two layouts' numbers in one profile: this pack's path, this geometry
+        if (ok && (nl != (uint32_t) g.nl || ne != (uint32_t) g.n_exp || pack != o.pack)) ok = false;
+        if (ok) {
+            pstats.assign((size_t) nl * ne, ProfExpert{});
+            for (size_t i = 0; i < pstats.size() && ok; ++i) {
+                ProfExpert pe{};
+                ok = std::fread(&pe.act, 8, 1, f) == 1 && std::fread(&pe.pref, 8, 1, f) == 1
+                  && std::fread(&pe.gen, 8, 1, f) == 1 && std::fread(&pe.wsum, 8, 1, f) == 1
+                  && std::fread(&pe.wmax, 8, 1, f) == 1 && std::fread(&pe.wmin, 8, 1, f) == 1
+                  && std::fread(&pe.last, 8, 1, f) == 1;
+                if (ok) pstats[i] = pe;
+            }
+        }
+        std::fclose(f);
+        if (!ok) {
+            pstats.assign((size_t) g.nl * g.n_exp, ProfExpert{});
+            return false;
+        }
+        prof_started = started;
+        prof_updated = updated;
+        prof_last_save = updated;
+        prof_tokens = toks; prof_prefill = pref; prof_gen = gen; prof_requests = reqs;
+        return true;
+    }
+    void prof_save() const {
+        uint32_t kexp = 0;
+        for (const Layer& l : L) {
+            if (!l.mtp && l.n_exp > 0) { kexp = (uint32_t) l.k_exp; break; }
+        }
+        const uint64_t now = (uint64_t) time(nullptr);
+        const std::string tmp = prof_path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return;
+        uint32_t ver = 1, nl = (uint32_t) g.nl, ne = (uint32_t) g.n_exp;
+        uint32_t on = xprof_on.load(std::memory_order_relaxed) ? 1u : 0u;
+        uint32_t nmtp = (uint32_t) g.n_mtp, plen = (uint32_t) o.pack.size();
+        static const char magic[8] = {'M', 'A', 'Y', 'A', 'X', 'P', '0', '1'};
+        bool ok = std::fwrite(magic, 1, 8, f) == 8
+               && std::fwrite(&ver, 4, 1, f) == 1 && std::fwrite(&nl, 4, 1, f) == 1
+               && std::fwrite(&ne, 4, 1, f) == 1 && std::fwrite(&kexp, 4, 1, f) == 1
+               && std::fwrite(&on, 4, 1, f) == 1
+               && std::fwrite(&prof_started, 8, 1, f) == 1 && std::fwrite(&now, 8, 1, f) == 1
+               && std::fwrite(&prof_tokens, 8, 1, f) == 1 && std::fwrite(&prof_prefill, 8, 1, f) == 1
+               && std::fwrite(&prof_gen, 8, 1, f) == 1 && std::fwrite(&prof_requests, 8, 1, f) == 1
+               && std::fwrite(&nmtp, 4, 1, f) == 1 && std::fwrite(&plen, 4, 1, f) == 1
+               && (plen == 0 || std::fwrite(o.pack.data(), 1, plen, f) == plen);
+        if (ok) {
+            std::lock_guard<std::mutex> lk(xprof_mu);
+            for (const ProfExpert& pe : pstats) {
+                ok = std::fwrite(&pe.act, 8, 1, f) == 1 && std::fwrite(&pe.pref, 8, 1, f) == 1
+                  && std::fwrite(&pe.gen, 8, 1, f) == 1 && std::fwrite(&pe.wsum, 8, 1, f) == 1
+                  && std::fwrite(&pe.wmax, 8, 1, f) == 1 && std::fwrite(&pe.wmin, 8, 1, f) == 1
+                  && std::fwrite(&pe.last, 8, 1, f) == 1;
+                if (!ok) break;
+            }
+        }
+        std::fclose(f);
+        if (!ok || !os::replace_file(tmp, prof_path)) {
+            std::remove(tmp.c_str());
+        } else {
+            prof_updated = now;
+            prof_last_save = now;
+        }
+    }
+    void prof_periodic() const {   // at the request ends (save_profile) and the engine's ends: the file, when due
+        if (!xprof_on.load(std::memory_order_relaxed)) return;
+        const uint64_t now = (uint64_t) time(nullptr);
+        const uint64_t base = prof_last_save != 0 ? prof_last_save : prof_started;
+        if (base != 0 && now - base < (uint64_t) prof_save_s) return;
+        prof_save();
+    }
+    void prof_tap(int il, int e, uint64_t delta, double w, bool has_w, uint64_t now) {
+        if (il < 0 || il >= g.nl || e < 0 || e >= g.n_exp) return;   // the drafter's layers never count here
+        std::lock_guard<std::mutex> lk(xprof_mu);
+        ProfExpert& pe = pstats[(size_t) il * g.n_exp + e];
+        const bool first = pe.act == 0;
+        pe.act += delta;
+        if (prof_phase.load(std::memory_order_relaxed) == 0) pe.pref += delta; else pe.gen += delta;
+        if (has_w) {
+            pe.wsum += w;
+            if (first) { pe.wmax = w; pe.wmin = w; }
+            else {
+                if (w > pe.wmax) pe.wmax = w;
+                if (w < pe.wmin) pe.wmin = w;
+            }
+        }
+        pe.last = now;
+    }
+    void prof_request_started() {
+        std::lock_guard<std::mutex> lk(xprof_mu);
+        ++prof_requests;
+        prof_updated = (uint64_t) time(nullptr);
+    }
+    void prof_request(long long prompt_tokens, long long gen_tokens) {
+        std::lock_guard<std::mutex> lk(xprof_mu);
+        prof_prefill += (uint64_t) std::max<long long>(0, prompt_tokens);
+        prof_gen += (uint64_t) std::max<long long>(0, gen_tokens);
+        prof_tokens = prof_prefill + prof_gen;
+        prof_updated = (uint64_t) time(nullptr);
+    }
+    void prof_set(bool on) {
+        xprof_on.store(on);
+        if (on && prof_started == 0) prof_started = (uint64_t) time(nullptr);
+        prof_save();   // a state change is persisted at once
+        std::fprintf(stderr, "ds4: expert profiler %s\n", on ? "on" : "off");
+    }
+    void prof_clear() {
+        {
+            std::lock_guard<std::mutex> lk(xprof_mu);
+            pstats.assign(pstats.size(), ProfExpert{});
+            prof_tokens = prof_prefill = prof_gen = prof_requests = 0;
+            prof_started = (uint64_t) time(nullptr);
+            prof_updated = prof_started;
+        }
+        prof_save();
+        std::fprintf(stderr, "ds4: expert profiler cleared (the model itself is untouched)\n");
+    }
+
     void save_profile() const {
+        prof_periodic();   // (the expert profiler's own file, when it is due)
         if (tstats.rounds > 0) {
             std::fprintf(stderr,
                          "TREE_SPEC: rounds=%lld avg_T=%.2f avg_acc=%.2f alt_wins=%lld(%.1f%%) alt_toks=%lld\n",
@@ -36719,6 +36915,7 @@ template <class F> static bool pool_guard(Model::Impl& p, int64_t keep, bool log
 bool Model::step(int token, bool logits, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
+    p.prof_phase.store(1, std::memory_order_relaxed);   // (the expert profiler's phase tag: decode)
     return pool_guard(p, p0, false, err, [&] { return p.step(token, logits, err); });
 }
 bool Model::part_serve(int port, std::string& err) { return p_->part_serve(port, err); }
@@ -36779,6 +36976,7 @@ std::string Model::where() const { return p_->where(); }
 bool Model::feed(const int* tokens, int n, int logits_rows, std::string& err, int after) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
+    p.prof_phase.store(0, std::memory_order_relaxed);   // (the expert profiler's phase tag: prefill)
     return pool_guard(p, p0, false, err, [&] { return feed_(tokens, n, logits_rows, err, after); });
 }
 bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, int after) {
@@ -36813,6 +37011,7 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
 bool Model::feed_mark(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
     Impl& p = *p_;
     const int64_t p0 = p.pos;
+    p.prof_phase.store(0, std::memory_order_relaxed);   // (the expert profiler's phase tag: prefill)
     return pool_guard(p, p0, false, err, [&] { return feed_mark_(tokens, n, logits_rows, slot, err); });
 }
 bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std::string& err) {
@@ -36855,6 +37054,7 @@ bool Model::feed_marks(const int* tokens, int n, int logits_rows, int slot,
         return slot >= 0 ? feed_mark(tokens, n, logits_rows, slot, err) : feed(tokens, n, logits_rows, err);
     Impl& p = *p_;
     const int64_t p0 = p.pos;
+    p.prof_phase.store(0, std::memory_order_relaxed);   // (the expert profiler's phase tag: prefill)
     return pool_guard(p, p0, false, err, [&] { return feed_marks_(tokens, n, logits_rows, slot, inner, err); });
 }
 bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
@@ -37242,6 +37442,12 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
+void Model::profiler_set(bool on) { p_->prof_set(on); }
+void Model::profiler_clear() { p_->prof_clear(); }
+void Model::profiler_save() const { p_->prof_save(); }
+bool Model::profiler_enabled() const { return p_->xprof_on.load(std::memory_order_relaxed); }
+void Model::profiler_request_started() { p_->prof_request_started(); }
+void Model::profiler_request(long long prompt_tokens, long long gen_tokens) { p_->prof_request(prompt_tokens, gen_tokens); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }

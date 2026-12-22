@@ -1,0 +1,40 @@
+/* serve/web/profiler.css - the Expert Profiler page: the dashboard's tiles, the controls, the canvas heatmap
+   (fixed layer labels beside a horizontally scrolling grid), the hover tooltip and the legend. */
+.prof { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+.prof__scroll { flex: 1; overflow-y: auto; }
+.prof__page { max-width: 1240px; margin: 0 auto; padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 14px; }
+.prof__head { display: flex; flex-direction: column; gap: 4px; }
+.prof__title { margin: 0; font-size: 20px; }
+.prof__sub { color: var(--st-ink-muted); font-size: 13px; max-width: 940px; line-height: 1.45; }
+.prof__err { color: var(--st-danger); }
+.prof-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 10px; }
+.prof-tile { background: var(--st-card); border: 1px solid var(--st-line); border-radius: 10px; padding: 10px 12px;
+             display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.prof-tile__l { color: var(--st-ink-muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+.prof-tile__v { font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
+.prof-tile__s { color: var(--st-ink-soft); font-size: 11px; }
+.prof-controls { display: flex; flex-wrap: wrap; gap: 10px 18px; align-items: center; background: var(--st-card);
+                 border: 1px solid var(--st-line); border-radius: 10px; padding: 10px 14px; }
+.prof-ctl { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--st-ink-soft); }
+.prof-ctl select { background: var(--st-bg); color: inherit; border: 1px solid var(--st-line-strong); border-radius: 6px;
+                   padding: 4px 8px; font: inherit; }
+.prof-ctl--thresh input[type="range"] { width: 120px; }
+.prof-ctl b { font-size: 12px; }
+.prof-controls__acts { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.prof-card { padding: 14px 16px; }
+.prof-heat { display: flex; gap: 4px; margin-top: 10px; }
+.prof-heat__labels { flex: none; margin-top: 18px; }
+.prof-heat__scroll { overflow-x: auto; overflow-y: hidden; flex: 1; min-width: 0; }
+.prof-heat__axis { display: block; }
+.prof-heat__grid { display: block; cursor: crosshair; }
+.prof-tip { position: fixed; z-index: 60; background: var(--st-card); border: 1px solid var(--st-line-strong);
+            border-radius: 8px; padding: 8px 10px; font-size: 12px; min-width: 216px;
+            box-shadow: 0 6px 24px rgba(0, 0, 0, .45); pointer-events: none; }
+.prof-tip__r { display: flex; justify-content: space-between; gap: 14px; line-height: 1.5; }
+.prof-tip__r span { color: var(--st-ink-muted); }
+.prof-legend { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 10px; font-size: 11px;
+               color: var(--st-ink-muted); }
+.prof-legend__bar { display: inline-flex; border-radius: 4px; overflow: hidden; }
+.prof-legend__bar i { width: 26px; height: 10px; display: inline-block; }
+.prof-legend__gap { display: inline-flex; align-items: center; gap: 5px; margin-left: 10px; }
+.prof-legend__gap i { width: 12px; height: 10px; border-radius: 2px; display: inline-block; }

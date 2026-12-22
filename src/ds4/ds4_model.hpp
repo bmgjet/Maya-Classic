@@ -434,6 +434,15 @@ public:
     void set_images(std::vector<Image> images);
 
     void save_profile() const;
+    /// Expert profiler: MAYA_DS4_PROFILER=1 at start, or PROFILE-SET 0|1 / PROFILE-CLEAR lines while serving. The
+    /// statistics live in <pack>/expert-stats.bin - per-layer per-expert activations by phase, router-weight stats,
+    /// timestamps - for pruning analysis outside Maya. Bookkeeping only: routing, placement and output untouched.
+    void profiler_set(bool on);
+    void profiler_clear();
+    void profiler_save() const;
+    bool profiler_enabled() const;
+    void profiler_request_started();
+    void profiler_request(long long prompt_tokens, long long gen_tokens);
     /// The pool's part server: answers one front at a time on port (never returns unless the port cannot be used).
     bool part_serve(int port, std::string& err);
     /// MAYA_MIXED_HELPER (DS4_RHELPER_SERVE=<name>): computes a lead engine's experts its VRAM leaves over, until it ends.
