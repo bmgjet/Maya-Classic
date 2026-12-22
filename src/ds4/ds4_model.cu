@@ -2460,6 +2460,7 @@ struct Model::Impl {
     };
     std::vector<ProfExpert> pstats;       // [g.nl][g.n_exp] - the trunk's routed experts, original indices
     std::atomic<bool> xprof_on{false};    // collecting? (MAYA_DS4_PROFILER=1 at start, or PROFILE-SET while serving)
+    mutable std::atomic<bool> prof_dirty{false};  // routed something since the last save: the periodic saves skip an idle profile
     std::atomic<int> prof_phase{0};       // 0: prefill, 1: decode - set by feed*/step, read by the taps
     mutable std::mutex xprof_mu;          // the taps and the saves; held for short bursts, never across a device call
     mutable uint64_t prof_updated = 0, prof_last_save = 0;
@@ -36492,7 +36493,7 @@ struct Model::Impl {
     void prof_init() {
         prof_path = o.pack + "/expert-stats.bin";
         const char* sv = std::getenv("DS4_PROFILER_SAVE_S");
-        if (sv != nullptr && std::atof(sv) >= 5.0) prof_save_s = std::atof(sv);
+        if (sv != nullptr && std::atof(sv) >= 1.0) prof_save_s = std::atof(sv);
         pstats.assign((size_t) g.nl * g.n_exp, ProfExpert{});
         const bool loaded = prof_load_stats();
         if (std::getenv("MAYA_DS4_PROFILER") != nullptr && std::atoi(std::getenv("MAYA_DS4_PROFILER")) != 0)
@@ -36571,8 +36572,12 @@ struct Model::Impl {
                && std::fwrite(&nmtp, 4, 1, f) == 1 && std::fwrite(&plen, 4, 1, f) == 1
                && (plen == 0 || std::fwrite(o.pack.data(), 1, plen, f) == plen);
         if (ok) {
-            std::lock_guard<std::mutex> lk(xprof_mu);
-            for (const ProfExpert& pe : pstats) {
+            std::vector<ProfExpert> snap;
+            {
+                std::lock_guard<std::mutex> lk(xprof_mu);
+                snap = pstats;
+            }
+            for (const ProfExpert& pe : snap) {
                 ok = std::fwrite(&pe.act, 8, 1, f) == 1 && std::fwrite(&pe.pref, 8, 1, f) == 1
                   && std::fwrite(&pe.gen, 8, 1, f) == 1 && std::fwrite(&pe.wsum, 8, 1, f) == 1
                   && std::fwrite(&pe.wmax, 8, 1, f) == 1 && std::fwrite(&pe.wmin, 8, 1, f) == 1
@@ -36586,10 +36591,13 @@ struct Model::Impl {
         } else {
             prof_updated = now;
             prof_last_save = now;
+            prof_dirty.store(false, std::memory_order_relaxed);
         }
     }
-    void prof_periodic() const {   // at the request ends (save_profile) and the engine's ends: the file, when due
+    void prof_periodic() const {   // at the request ends, in the decode's turn and the engine's ends: the file, when
+                                   // due and when it changed (an idle profile is never rewritten)
         if (!xprof_on.load(std::memory_order_relaxed)) return;
+        if (!prof_dirty.load(std::memory_order_relaxed)) return;
         const uint64_t now = (uint64_t) time(nullptr);
         const uint64_t base = prof_last_save != 0 ? prof_last_save : prof_started;
         if (base != 0 && now - base < (uint64_t) prof_save_s) return;
@@ -36611,11 +36619,13 @@ struct Model::Impl {
             }
         }
         pe.last = now;
+        prof_dirty.store(true, std::memory_order_relaxed);
     }
     void prof_request_started() {
         std::lock_guard<std::mutex> lk(xprof_mu);
         ++prof_requests;
         prof_updated = (uint64_t) time(nullptr);
+        prof_dirty.store(true, std::memory_order_relaxed);
     }
     void prof_request(long long prompt_tokens, long long gen_tokens) {
         std::lock_guard<std::mutex> lk(xprof_mu);
@@ -36623,6 +36633,7 @@ struct Model::Impl {
         prof_gen += (uint64_t) std::max<long long>(0, gen_tokens);
         prof_tokens = prof_prefill + prof_gen;
         prof_updated = (uint64_t) time(nullptr);
+        prof_dirty.store(true, std::memory_order_relaxed);
     }
     void prof_set(bool on) {
         xprof_on.store(on);
@@ -37445,6 +37456,7 @@ void Model::save_profile() const { p_->save_profile(); }
 void Model::profiler_set(bool on) { p_->prof_set(on); }
 void Model::profiler_clear() { p_->prof_clear(); }
 void Model::profiler_save() const { p_->prof_save(); }
+void Model::profiler_tick() const { p_->prof_periodic(); }
 bool Model::profiler_enabled() const { return p_->xprof_on.load(std::memory_order_relaxed); }
 void Model::profiler_request_started() { p_->prof_request_started(); }
 void Model::profiler_request(long long prompt_tokens, long long gen_tokens) { p_->prof_request(prompt_tokens, gen_tokens); }

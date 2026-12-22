@@ -2236,6 +2236,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
+            m.profiler_tick();
             std::fflush(stdout);
             bool end = false;
             for (int e : eos) end = end || tok == e;
@@ -2836,6 +2837,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     break;
                 }
             }
+            m.profiler_tick();
             if (busy_n / 8 != n0 / 8) {   // the Monitor's line, every 8 tokens of all of them
                 std::string st = stat_text(busy_t1, busy_s, busy_io, busy_n, 0, 0);
                 st += " active=" + std::to_string(acts.size()) + turns_text();

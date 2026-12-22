@@ -440,6 +440,7 @@ public:
     void profiler_set(bool on);
     void profiler_clear();
     void profiler_save() const;
+    void profiler_tick() const;
     bool profiler_enabled() const;
     void profiler_request_started();
     void profiler_request(long long prompt_tokens, long long gen_tokens);

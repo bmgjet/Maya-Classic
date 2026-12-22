@@ -19,6 +19,7 @@ last_activated (epoch seconds; 0: never).
 from __future__ import annotations
 
 import struct
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -204,7 +205,7 @@ def http_get(svc, path: str, query: dict):
     if path == "/api/profiler/status":
         eng = getattr(svc, "engine", None)
         running = eng is not None and getattr(eng, "proc", None) is not None and eng.proc.poll() is None
-        out = {"exists": p is not None, "engine_running": running, "pack": pack}
+        out = {"exists": p is not None, "engine_running": running, "pack": pack, "now": int(time.time())}
         if p:
             out.update(dashboard(p, float((query.get("rare") or ["1.0"])[0])))
             out["model"] = getattr(svc, "model", "") or ""

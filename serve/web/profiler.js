@@ -15,10 +15,12 @@ const METRICS = [["count", "Activation count"], ["freq", "Activation frequency"]
                  ["wsum", "Cumulative router weight"], ["wmax", "Max router weight"]];
 const FILTERS = [["all", "All experts"], ["never", "Never used"], ["rare", "Rarely used"], ["frequent", "Frequently used"],
                  ["prefill", "Prefill only"], ["gen", "Generation only"], ["combined", "Combined usage"]];
-// the graduated scale, dark blue (never) to red (extremely high); grey is "no data", never "zero"
-const SCALE = ["#16244d", "#1e5fa8", "#19b6c9", "#3fae4a", "#e8c832", "#e8862a", "#d93a2b"];
+// the graduated scale, soft grey (never) to red (extremely high); dark grey is "no data", never "zero"
+const SCALE = ["#cdd2dc", "#1e5fa8", "#19b6c9", "#3fae4a", "#e8c832", "#e8862a", "#d93a2b"];
+const SCALE_LBL = ["never", "rare", "low", "moderate", "above avg", "high", "very high"];
 const NODATA = "#3a3f4a";
 const BUCKETS = [0.02, 0.08, 0.2, 0.45, 0.75];   // ratio-to-layer-max stops between the scale colours
+const GLOW_S = 3;                                 // a cell stays lit this long after its last routing
 
 async function jget(path) {
   const r = await fetch(path, {headers: headers()});
@@ -59,20 +61,39 @@ export function ProfilerPage() {
   const [zoom, setZoom] = useState(store.get("prof-zoom", 14));
   const [tip, setTip] = useState(null);
   const gridRef = useRef(null), axisRef = useRef(null), labRef = useRef(null), scrollRef = useRef(null);
+  const lastUpd = useRef(0), glowRef = useRef(false), srvRef = useRef(0), threshRef = useRef(thresh);
+  const [pulse, setPulse] = useState(0);
+  threshRef.current = thresh;
 
+  const srvNow = (s, t0) => (s.now ? s.now + (Date.now() - t0) / 1000 : Math.floor(Date.now() / 1000));
   const load = async (heat) => {
     try {
-      const s = await jget("/api/profiler/status?rare=" + encodeURIComponent(thresh));
+      const t0 = Date.now();
+      const s = await jget("/api/profiler/status?rare=" + encodeURIComponent(threshRef.current));
+      srvRef.current = srvNow(s, t0);
       setSt(s); setErr("");
+      lastUpd.current = s.exists ? s.updated_at : 0;
       if (heat && s.exists) setHm(await jget("/api/profiler/heatmap"));
       else if (!s.exists) setHm(null);
     } catch (e) { setErr(e.message); }
   };
   useEffect(() => {
     load(true);
-    const t1 = setInterval(() => load(false), 30000);    // the dashboard's numbers, every 30 s
-    const t2 = setInterval(() => load(true), 300000);    // the grid itself, every 5 min
-    return () => { clearInterval(t1); clearInterval(t2); };
+    const t = setInterval(() => {
+      const t0 = Date.now();
+      jget("/api/profiler/status?rare=" + encodeURIComponent(threshRef.current))
+        .then((s) => {
+          srvRef.current = srvNow(s, t0);
+          setSt(s); setErr("");
+          if (!s.exists) { setHm(null); lastUpd.current = 0; return; }
+          if (s.updated_at !== lastUpd.current) {
+            lastUpd.current = s.updated_at;
+            jget("/api/profiler/heatmap").then(setHm).catch((e) => setErr(e.message));
+          } else if (glowRef.current) setPulse((p) => p + 1);
+        })
+        .catch((e) => setErr(e.message));
+    }, 1000);
+    return () => clearInterval(t);
   }, []);
   useEffect(() => { const t = setTimeout(() => load(false), 350); return () => clearTimeout(t); }, [thresh]);
 
@@ -170,13 +191,37 @@ export function ProfilerPage() {
       }
     }
     gc.globalAlpha = 1;
+    // the cells the model routed in the last GLOW_S seconds of server time: lit white over their colour
+    const nowS = srvRef.current || Math.floor(Date.now() / 1000);
+    const s2 = cell - (cell > 3 ? 1 : 0);
+    const lit = [];
+    for (let i = 0; i < nl * ne; ++i) {
+      if (!q[i]) continue;
+      const last = hm.lasts[i];
+      if (last && nowS - last <= GLOW_S) lit.push(i);
+    }
+    glowRef.current = lit.length > 0;
+    if (lit.length) {
+      gc.beginPath();
+      for (const i of lit) {
+        const l = Math.floor(i / ne), e = i - l * ne;
+        gc.rect(e * cell + 0.5, l * cell + 0.5, s2 - 1, s2 - 1);
+      }
+      gc.globalAlpha = 0.4;
+      gc.fillStyle = "#ffffff";
+      gc.fill();
+      gc.globalAlpha = 1;
+      gc.strokeStyle = "rgba(255, 255, 255, 0.9)";
+      gc.lineWidth = 1;
+      gc.stroke();
+    }
     // the expert numbers along the top, the layer numbers down the left
     ac.fillStyle = "#8b91a0"; ac.font = "9px system-ui, sans-serif"; ac.textAlign = "center";
     const step = Math.max(1, Math.ceil(34 / cell));
     for (let e = 0; e < ne; e += step) ac.fillText(String(e), e * cell + cell / 2, 12);
     lc.fillStyle = "#8b91a0"; lc.font = "9px system-ui, sans-serif"; lc.textAlign = "right";
     for (let l = 0; l < nl; ++l) lc.fillText(String(l), 40, l * cell + cell / 2 + 3);
-  }, [hm, metric, filter, thresh, zoom]);
+  }, [hm, metric, filter, thresh, zoom, pulse]);
 
   // ---- the hover tooltip
   const onMove = (ev) => {
@@ -222,7 +267,7 @@ export function ProfilerPage() {
       ${err ? html`<p class="card__note prof__err">${err}</p>` : null}
       ${st && !st.exists ? html`<div class="card"><div class="card__head"><span class="card__title">No profile data yet</span></div>
         <p class="card__note">The engine has not saved any routing statistics. Turn profiling on and run the model -
-          the numbers arrive at the request ends and on a five-minute cadence after that.</p></div>` : null}
+          the numbers arrive as it runs: the grid refreshes every second and the cells it routes light up.</p></div>` : null}
       ${st && st.exists ? html`<div class="prof-stats">
         ${stat("Model", st.model || "–", st.engine_running ? "engine running" : "engine not running")}
         ${stat("Profiling", st.enabled ? "on" : "off", st.enabled ? "recording routing" : "the engine is not recording")}
@@ -271,9 +316,10 @@ export function ProfilerPage() {
           </div>
         </div>
         <div class="prof-legend">
-          <span class="prof-legend__bar">${SCALE.map((c) => html`<i style=${`background:${c}`} key=${c}></i>`)}</span>
-          <span class="prof-legend__lbl">never</span><span>rare</span><span>low</span><span>moderate</span>
-          <span>above avg</span><span>high</span><span>very high</span>
+          <span class="prof-legend__scale">
+            <span class="prof-legend__bar">${SCALE.map((c) => html`<i style=${`background:${c}`} key=${c}></i>`)}</span>
+            <span class="prof-legend__lbls">${SCALE_LBL.map((t) => html`<span key=${t}>${t}</span>`)}</span>
+          </span>
           <span class="prof-legend__gap"><i style=${`background:${NODATA}`}></i> no data for this metric</span>
           <span class="prof-legend__gap">dimmed: outside the filter</span>
         </div>
