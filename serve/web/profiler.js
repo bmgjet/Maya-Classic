@@ -126,7 +126,7 @@ export function ProfilerPage() {
     const g = gridRef.current, a = axisRef.current, lb = labRef.current;
     if (!g || !a || !lb || !hm) return;
     const cell = zoom, nl = hm.n_layers, ne = hm.n_experts, toks = hm.total_tokens || 0;
-    const W = ne * cell, H = nl * cell;
+    const W = nl * cell, H = ne * cell;   // layers across the top (40 columns), experts down the side
     g.width = W; g.height = H; a.width = W; a.height = 18; lb.width = 46; lb.height = H;
     const gc = g.getContext("2d"), ac = a.getContext("2d"), lc = lb.getContext("2d");
     gc.clearRect(0, 0, W, H); ac.clearRect(0, 0, W, 18); lc.clearRect(0, 0, 46, H);
@@ -187,7 +187,7 @@ export function ProfilerPage() {
         const i = l * ne + e;
         gc.globalAlpha = q[i] ? 1 : 0.12;
         gc.fillStyle = color(i, l);
-        gc.fillRect(e * cell, l * cell, cell - (cell > 3 ? 1 : 0), cell - (cell > 3 ? 1 : 0));
+        gc.fillRect(l * cell, e * cell, cell - (cell > 3 ? 1 : 0), cell - (cell > 3 ? 1 : 0));
       }
     }
     gc.globalAlpha = 1;
@@ -205,7 +205,7 @@ export function ProfilerPage() {
       gc.beginPath();
       for (const i of lit) {
         const l = Math.floor(i / ne), e = i - l * ne;
-        gc.rect(e * cell + 0.5, l * cell + 0.5, s2 - 1, s2 - 1);
+        gc.rect(l * cell + 0.5, e * cell + 0.5, s2 - 1, s2 - 1);
       }
       gc.globalAlpha = 0.4;
       gc.fillStyle = "#ffffff";
@@ -215,12 +215,13 @@ export function ProfilerPage() {
       gc.lineWidth = 1;
       gc.stroke();
     }
-    // the expert numbers along the top, the layer numbers down the left
+    // the layer numbers along the top, the expert numbers down the left
     ac.fillStyle = "#8b91a0"; ac.font = "9px system-ui, sans-serif"; ac.textAlign = "center";
-    const step = Math.max(1, Math.ceil(34 / cell));
-    for (let e = 0; e < ne; e += step) ac.fillText(String(e), e * cell + cell / 2, 12);
+    const step = Math.max(1, Math.ceil(12 / cell));
+    for (let l = 0; l < nl; l += step) ac.fillText(String(l), l * cell + cell / 2, 12);
     lc.fillStyle = "#8b91a0"; lc.font = "9px system-ui, sans-serif"; lc.textAlign = "right";
-    for (let l = 0; l < nl; ++l) lc.fillText(String(l), 40, l * cell + cell / 2 + 3);
+    const estep = Math.max(1, Math.ceil(11 / cell));
+    for (let e = 0; e < ne; e += estep) lc.fillText(String(e), 40, e * cell + cell / 2 + 3);
   }, [hm, metric, filter, thresh, zoom, pulse]);
 
   // ---- the hover tooltip
@@ -228,8 +229,8 @@ export function ProfilerPage() {
     const g = gridRef.current;
     if (!g || !hm) return;
     const r = g.getBoundingClientRect();
-    const e = Math.floor((ev.clientX - r.left) / zoom), l = Math.floor((ev.clientY - r.top) / zoom);
-    if (e < 0 || l < 0 || l >= hm.n_layers || e >= hm.n_experts) { setTip(null); return; }
+    const l = Math.floor((ev.clientX - r.left) / zoom), e = Math.floor((ev.clientY - r.top) / zoom);
+    if (l < 0 || e < 0 || l >= hm.n_layers || e >= hm.n_experts) { setTip(null); return; }
     setTip({x: ev.clientX, y: ev.clientY, l, e, i: l * hm.n_experts + e});
   };
 
@@ -306,7 +307,7 @@ export function ProfilerPage() {
       </div>` : null}
       ${hm ? html`<div class="card prof-card">
         <div class="card__head"><span class="card__title">The routed experts</span>
-          <span class="card__sub">rows: MoE layers · columns: experts · ${METRICS.find((m) => m[0] === metric)[1]} ·
+          <span class="card__sub">columns: MoE layers · rows: experts · ${METRICS.find((m) => m[0] === metric)[1]} ·
             colours graded per layer against its busiest expert (hover a cell for the exact numbers)</span></div>
         <div class="prof-heat">
           <canvas class="prof-heat__labels" ref=${labRef} aria-hidden="true"></canvas>
