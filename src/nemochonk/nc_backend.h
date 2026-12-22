@@ -307,6 +307,20 @@ class backend {
         return 0;
     }
 
+    // --- the expert profiler (optional) --------------------------------------------------------------------------
+    // The backends that record their MoE routing (the CUDA one, in the ds4 engine's expert-stats.bin format) answer
+    // these; the others do nothing. Bookkeeping only: routing, placement, sampling and output are untouched.
+    virtual void profiler_set(bool on) { (void) on; }
+    virtual void profiler_clear() {}
+    virtual void profiler_save() const {}
+    virtual void profiler_tick() const {}
+    virtual void profiler_phase(bool decode) { (void) decode; }
+    virtual void profiler_request_started() {}
+    virtual void profiler_request(long long prompt_tokens, long long gen_tokens) {
+        (void) prompt_tokens;
+        (void) gen_tokens;
+    }
+
     // --- state as bytes (optional; docs/qwen4moe/STATE.md) ------------------------------------------------------
     // True when the four calls below work.
     virtual bool state_io() const { return false; }

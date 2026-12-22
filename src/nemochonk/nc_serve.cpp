@@ -1645,7 +1645,21 @@ struct serve_session::impl {
         split(line, f);
         const std::string w = f.empty() ? std::string() : f[0].str();
         std::string       msg;
-        if (w == "VLEND") {
+        if (w == "PROFILE-SET") {
+            const std::string v = f.size() > 1 ? f[1].str() : std::string();
+            if (v != "0" && v != "1" && v != "on" && v != "off") {
+                emit("ERR PROFILE-SET wants 0 or 1\n");
+                return;
+            }
+            const bool on = v == "1" || v == "on";
+            be.profiler_set(on);
+            emit(strf("PROFILE-OK enabled=%d\n", on ? 1 : 0));
+            return;
+        } else if (w == "PROFILE-CLEAR") {
+            be.profiler_clear();
+            emit("PROFILE-OK cleared\n");
+            return;
+        } else if (w == "VLEND") {
             msg = "VLEND: this engine lends no memory to a picture encoder (it sends no INFO vision_lend)";
         } else if (w == "VRECLAIM") {
             msg = "VRECLAIM: this engine has lent no memory";
@@ -1951,6 +1965,7 @@ struct serve_session::impl {
             }
         }
 
+        be.profiler_request_started();
         const int64_t          n = (int64_t) r.ids.size();
         const backend_counters c0 = be.counters();
         int64_t                n_gen = 0, reused = 0, read = 0;
@@ -1993,6 +2008,7 @@ struct serve_session::impl {
                 logits.clear();
                 int64_t done_before = 0;  // the inputs of the pieces before this one (from `reused` on)
                 bool    quiet       = stopped_by != halt::none || out_broken;
+                be.profiler_phase(false);
                 for (size_t pi = 0; !quiet && pi < plan.pieces.size(); ++pi) {
                     const prompt_plan::piece & pc = plan.pieces[pi];
                     if (pc.at + pc.n <= reused) {
@@ -2011,6 +2027,7 @@ struct serve_session::impl {
                     }
                     snaps_between(snaps, pc.at + skip, pc.at + pc.n, ao.snap_at);
                     ao.progress = [&](int64_t done, int64_t) {
+                        be.profiler_tick();
                         const double ms = ms_between(t0, clk::now());
                         emit(strf("PP %lld %lld %s %s %lld\n", (long long) (reused + done_before + done),
                                   (long long) n, num(ms, 1).c_str(),
@@ -2027,6 +2044,7 @@ struct serve_session::impl {
                 }
                 prompt_ms = ms_between(t0, clk::now());
                 t_dec     = clk::now();
+                be.profiler_phase(true);
 
                 if (stopped_by == halt::none && !out_broken && read == n - reused) {
                     if (logits.size() != n_vocab) {
@@ -2089,6 +2107,7 @@ struct serve_session::impl {
                     int64_t                stat_gen0 = 0;
                     int64_t                stat_gen_cur = 0;
                     ds.wrote = [&](int32_t tok) {
+                        be.profiler_tick();
                         ++stat_gen_cur;
                         ++think_written;
                         if (tok == r.think_end || (r.think_also >= 0 && tok == r.think_also)) {
@@ -2198,6 +2217,8 @@ struct serve_session::impl {
                      (unsigned long long) (c1.expert_lookups - c0.expert_lookups));
         emit(tail);
         ch->done(idx);
+        be.profiler_request(n, n_gen);
+        be.profiler_save();
     }
 
     // --- several conversations (3.4) -----------------------------------------------------------------------------
