@@ -526,6 +526,9 @@ def main() -> int:
                                   "file of general.type mtp; none: no drafts)")
     ap.add_argument("--drafter", help="the DFly2 drafter's GGUF (default: the folder's file of general.type drafter; "
                                       "none: left out)")
+    ap.add_argument("--engram-table", help="a raw F8_E4M3 file (rows x head_dim bytes) for the Engram table "
+                    "instead of the set's own (sets whose table is in another quantization, e.g. IQ4_NL): "
+                    "the pack points tensors.txt at it; the file lives beside the set")
     ap.add_argument("--engram-eps", type=float, help="the Engram norms' eps (default: the engine's, FP32's machine "
                     "epsilon; 0.0078125: the release run in BF16)")
     a = ap.parse_args()
@@ -558,6 +561,22 @@ def main() -> int:
             if name in tensors:
                 raise SystemExit("%s twice in the set" % name)
             tensors[name] = (typ, dims, i, g.data_start + off)
+    n_files = len(gs + ([mtp] if mtp is not None else []) + ([dfly] if dfly is not None else []) +
+                ([vis] if vis is not None else []))
+    if a.engram_table:
+        raw = pathlib.Path(a.engram_table).expanduser()
+        if not raw.is_absolute():
+            raw = (model / raw) if (model / raw).exists() else raw.resolve()
+        ename = "per_layer_token_embd.weight"
+        if ename not in tensors:
+            raise SystemExit("--engram-table: the set has no Engram table to replace")
+        dims0 = tensors[ename][1]
+        size = raw.stat().st_size
+        if size != dims0[0] * dims0[1]:
+            raise SystemExit("--engram-table: %s is %d bytes; the table is %d rows of %d = %d" %
+                             (raw.name, size, dims0[1], dims0[0], dims0[0] * dims0[1]))
+        lines.append("file %d %s" % (n_files, os.path.relpath(raw, model)))
+        tensors[ename] = (43, dims0, n_files, 0)
     for name, (typ, dims, i, off) in tensors.items():
         lines.append("t %s %s %d %d %d %s" % (name, TYPES[typ][0], i, off, nbytes(typ, dims), " ".join(map(str, dims))))
     need = ["token_embd.weight", "output.weight", "output_norm.weight", "output_hc_fn.weight"]
