@@ -157,6 +157,20 @@ public:
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
     /// only place it moves them, so an answer runs on one placement; nothing where it is off
     void idle();
+    /// The expert profiler (the ds4 engine's, the same expert-stats.bin in the pack's directory, the same endpoints
+    /// and page): per trunk layer and expert - activations by phase, router-weight sums/max/min, the last
+    /// activation's time.  On at a start with HY4_PROFILER=1, or PROFILE-SET while serving; bookkeeping only -
+    /// routing, placement, sampling and output are untouched.
+    void profiler_set(bool on);
+    void profiler_clear();
+    void profiler_save() const;
+    void profiler_tick() const;
+    void profiler_phase(bool decode);
+    void profiler_request_started();
+    void profiler_request(long long prompt_tokens, long long gen_tokens);
+    /// From the first served request on, the taps count: the load's warm-up and the measuring are not a client's
+    /// sequence, and their routes stay out of the profile (as HY4_HOT's do).
+    void profiler_begin();
     /// Page-lock a host buffer the logits go to (the copies then run at the link's speed, not through the driver's
     /// staging); unpin it before it is freed.  false: left as it was
     static bool pin(void* p, size_t bytes);

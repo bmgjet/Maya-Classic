@@ -1559,6 +1559,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
         std::string fail;
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
+            m.profiler_tick();
             emit_T(t);
             ++produced;
             lk.add(t);
@@ -1722,6 +1723,8 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
             std::string perr;
             if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
             m.idle();
+            m.profiler_request((long long) r.ids.size(), produced);
+            m.profiler_save();
         }
         std::fprintf(stderr,
                      "maya hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
@@ -1730,6 +1733,34 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
     return failed ? DR_ERR : DR_END;
+}
+
+// (the expert profiler's commands, the ds4 engine's: PROFILE-SET 0|1 and PROFILE-CLEAR answer PROFILE-OK, which
+// the server's profiler endpoints wait for; applied between requests, like every command here)
+static bool prof_command(hy4::Model& m, const std::string& line) {
+    if (line.rfind("PROFILE-SET", 0) == 0) {
+        size_t a = 12;
+        while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) ++a;
+        const std::string v = line.substr(a);
+        if (v == "1" || v == "on") {
+            m.profiler_set(true);
+            std::printf("PROFILE-OK enabled=1\n");
+        } else if (v == "0" || v == "off") {
+            m.profiler_set(false);
+            std::printf("PROFILE-OK enabled=0\n");
+        } else {
+            std::printf("ERR PROFILE-SET wants 0 or 1\n");
+        }
+        std::fflush(stdout);
+        return true;
+    }
+    if (line.rfind("PROFILE-CLEAR", 0) == 0) {
+        m.profiler_clear();
+        std::printf("PROFILE-OK cleared\n");
+        std::fflush(stdout);
+        return true;
+    }
+    return false;
 }
 
 int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure, int need,
@@ -1761,6 +1792,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
     std::fflush(stdout);
+    m.profiler_begin();
     std::fprintf(stderr, "maya hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, WRAP, "
                          "QUIT\n");
 #if defined(SIGPIPE)
@@ -1778,6 +1810,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     while (in.next(line)) {
         std::string& err = cs.err;
         if (line == "QUIT") break;
+        if (prof_command(m, line)) continue;
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
             std::printf("ERR unsupported command '%s' (GEN, GENI, STOP, WRAP and QUIT)\n",
                         line.substr(0, line.find(' ')).c_str());
@@ -1809,8 +1842,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             done_cancel(r.ids.size());
             continue;
         }
+        m.profiler_request_started();
+        m.profiler_phase(false);
         // (PR2) prompt path, then decode -- same single loop as mainline v1.2.30
         if (!prefill_step(cs, m, slots, in, lg, err)) continue;
+        m.profiler_phase(true);
         // (PR2-2b) begin_decode was the old decode_round entry; N=1 calls it once here (same order/values).
         begin_decode(cs, m, lg, counter, n_draft, floor0, n_more, sure, need, la);
         decode_round(cs, m, in, lg, err, counter, eos, n_draft, floor0, n_more, sure, need, la, -1);   // rounds<0 = run to end
@@ -1850,6 +1886,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
         std::printf("NOTE MAYA_HY4_SLOT_KEEP: off with --parallel N (each conversation holds its own state)\n");
     std::printf("READY %lld stop multi=%d\n", (long long) m.max_ctx(), N);
     std::fflush(stdout);
+    m.profiler_begin();
     std::fprintf(stderr, "maya hy4 serve --parallel %d: GEN <max_new> [keys incl rid=N] <ids>; STOP <rid>; WRAP; QUIT\n", N);
 #if defined(SIGPIPE)
     std::signal(SIGPIPE, SIG_IGN);
@@ -1901,6 +1938,7 @@ static int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_dra
                 l = std::move(in.q.front()); in.q.pop_front();
             }
             if (l == "QUIT") { quit = true; break; }
+            if (prof_command(m, l)) continue;
             if (l.rfind("GEN ", 0) != 0 && l.rfind("GENI ", 0) != 0) continue;
             Pending p;
             p.r = Req{};

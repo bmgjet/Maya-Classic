@@ -8454,6 +8454,195 @@ struct Model::Impl {
         for (int i = 0; i < T * g.n_used; ++i) ++c[shost().h_ids[i]];
     }
 
+    // ---- the expert profiler ----
+    // The ds4 engine's profiler and its file (magic "MAYAXP01", read by serve/profiler.py): per trunk layer and
+    // expert - activations by phase, router-weight sums/max/min, the last activation's time - in the pack's
+    // expert-stats.bin.  The taps sit where the host already sees every routing (the CPU lane's picks and weights
+    // after their copy back), so a window whose picks never come to the host side is not counted; the MTP block's
+    // rows never count.  Bookkeeping only: routing, placement, sampling and output are untouched.
+    struct XpExpert {
+        uint64_t act = 0, pref = 0, gen = 0;
+        double wsum = 0.0, wmax = 0.0, wmin = 0.0;
+        uint64_t last = 0;
+    };
+    std::vector<XpExpert> xp_stats;                 // [g.n_layer][g.n_expert]: the trunk's routed experts, original indices
+    std::atomic<bool> xprof_on{false};              // collecting? (HY4_PROFILER=1 at start, or PROFILE-SET while serving)
+    mutable std::atomic<bool> xp_dirty{false};      // routed something since the last save: the periodic saves skip an idle profile
+    std::atomic<int> xp_phase{0};                   // 0: prefill, 1: decode - the engine sets it, the taps read it
+    std::atomic<bool> xp_ready{false};              // serving began: the load's warm-up and measuring stay out
+    mutable std::mutex xp_mu;                       // the taps and the saves; held for short bursts, never across a device call
+    std::string xp_path;
+    double xp_save_s = 300.0;                       // HY4_PROFILER_SAVE_S: the periodic save's spacing
+    uint64_t xp_started = 0;
+    mutable uint64_t xp_updated = 0, xp_last_save = 0;
+    uint64_t xp_tokens = 0, xp_prefill = 0, xp_gen = 0, xp_requests = 0;
+    uint32_t xp_mtp_excluded = 0;                   // the MTP block, never counted
+
+    static uint64_t xp_now() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+    void xp_init() {
+        if (o.pack.empty() || g.n_expert == 0 || g.n_layer == 0) return;
+        xp_path = o.pack + "/expert-stats.bin";
+        const char* sv = std::getenv("HY4_PROFILER_SAVE_S");
+        if (sv != nullptr && std::atof(sv) >= 1.0) xp_save_s = std::atof(sv);
+        xp_stats.assign((size_t) g.n_layer * g.n_expert, XpExpert{});
+        xp_mtp_excluded = M.mtp ? 1u : 0u;
+        const bool loaded = xp_load();
+        if (std::getenv("HY4_PROFILER") != nullptr && std::atoi(std::getenv("HY4_PROFILER")) != 0) {
+            xprof_on.store(true);
+        }
+        if (xprof_on.load(std::memory_order_relaxed)) {
+            if (xp_started == 0) xp_started = xp_now();
+            std::fprintf(stderr, "maya-hy4: expert profiler on: %d layers x %d experts -> %s, saved every %.0f s%s\n",
+                         g.n_layer, g.n_expert, xp_path.c_str(), xp_save_s,
+                         loaded ? " (the previous run's numbers loaded)" : "");
+            xp_save();
+        } else if (loaded) {
+            std::fprintf(stderr, "maya-hy4: %s exists but the profiler is off (HY4_PROFILER=1 or PROFILE-SET 1)\n",
+                         xp_path.c_str());
+        }
+    }
+    bool xp_load() {
+        std::FILE* f = std::fopen(xp_path.c_str(), "rb");
+        if (f == nullptr) return false;
+        char magic[8];
+        uint32_t ver = 0, nl = 0, ne = 0, kexp = 0, on = 0, nmtp = 0, plen = 0;
+        uint64_t started = 0, updated = 0, toks = 0, pref = 0, gen = 0, reqs = 0;
+        bool ok = std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "MAYAXP01", 8) == 0
+               && std::fread(&ver, 4, 1, f) == 1 && ver == 1
+               && std::fread(&nl, 4, 1, f) == 1 && std::fread(&ne, 4, 1, f) == 1
+               && std::fread(&kexp, 4, 1, f) == 1 && std::fread(&on, 4, 1, f) == 1
+               && std::fread(&started, 8, 1, f) == 1 && std::fread(&updated, 8, 1, f) == 1
+               && std::fread(&toks, 8, 1, f) == 1 && std::fread(&pref, 8, 1, f) == 1
+               && std::fread(&gen, 8, 1, f) == 1 && std::fread(&reqs, 8, 1, f) == 1
+               && std::fread(&nmtp, 4, 1, f) == 1 && std::fread(&plen, 4, 1, f) == 1 && plen < 4096;
+        std::string pack(plen, '\0');
+        if (plen > 0) ok = std::fread(&pack[0], 1, plen, f) == plen;
+        // never two models' or two layouts' numbers in one profile: this geometry, this top-k
+        if (ok && (nl != (uint32_t) g.n_layer || ne != (uint32_t) g.n_expert || kexp != (uint32_t) g.n_used)) ok = false;
+        if (ok) {
+            xp_stats.assign((size_t) nl * ne, XpExpert{});
+            for (size_t i = 0; i < xp_stats.size() && ok; ++i) {
+                XpExpert pe{};
+                ok = std::fread(&pe.act, 8, 1, f) == 1 && std::fread(&pe.pref, 8, 1, f) == 1
+                  && std::fread(&pe.gen, 8, 1, f) == 1 && std::fread(&pe.wsum, 8, 1, f) == 1
+                  && std::fread(&pe.wmax, 8, 1, f) == 1 && std::fread(&pe.wmin, 8, 1, f) == 1
+                  && std::fread(&pe.last, 8, 1, f) == 1;
+                if (ok) xp_stats[i] = pe;
+            }
+        }
+        std::fclose(f);
+        if (!ok) {
+            xp_stats.assign((size_t) g.n_layer * g.n_expert, XpExpert{});
+            return false;
+        }
+        xp_started = started;
+        xp_updated = updated;
+        xp_last_save = updated;
+        xp_tokens = toks; xp_prefill = pref; xp_gen = gen; xp_requests = reqs;
+        return true;
+    }
+    void xp_save() const {
+        if (xp_path.empty()) return;
+        const uint64_t now = xp_now();
+        const std::string tmp = xp_path + ".tmp";
+        std::FILE* f = std::fopen(tmp.c_str(), "wb");
+        if (f == nullptr) return;
+        uint32_t ver = 1, nl = (uint32_t) g.n_layer, ne = (uint32_t) g.n_expert, kexp = (uint32_t) g.n_used;
+        uint32_t on = xprof_on.load(std::memory_order_relaxed) ? 1u : 0u;
+        uint32_t nmtp = xp_mtp_excluded, plen = (uint32_t) o.pack.size();
+        static const char magic[8] = {'M', 'A', 'Y', 'A', 'X', 'P', '0', '1'};
+        bool ok = std::fwrite(magic, 1, 8, f) == 8
+               && std::fwrite(&ver, 4, 1, f) == 1 && std::fwrite(&nl, 4, 1, f) == 1
+               && std::fwrite(&ne, 4, 1, f) == 1 && std::fwrite(&kexp, 4, 1, f) == 1
+               && std::fwrite(&on, 4, 1, f) == 1
+               && std::fwrite(&xp_started, 8, 1, f) == 1 && std::fwrite(&now, 8, 1, f) == 1
+               && std::fwrite(&xp_tokens, 8, 1, f) == 1 && std::fwrite(&xp_prefill, 8, 1, f) == 1
+               && std::fwrite(&xp_gen, 8, 1, f) == 1 && std::fwrite(&xp_requests, 8, 1, f) == 1
+               && std::fwrite(&nmtp, 4, 1, f) == 1 && std::fwrite(&plen, 4, 1, f) == 1
+               && (plen == 0 || std::fwrite(o.pack.data(), 1, plen, f) == plen);
+        if (ok) {
+            std::vector<XpExpert> snap;
+            {
+                std::lock_guard<std::mutex> lk(xp_mu);
+                snap = xp_stats;
+            }
+            for (const XpExpert& pe : snap) {
+                ok = std::fwrite(&pe.act, 8, 1, f) == 1 && std::fwrite(&pe.pref, 8, 1, f) == 1
+                  && std::fwrite(&pe.gen, 8, 1, f) == 1 && std::fwrite(&pe.wsum, 8, 1, f) == 1
+                  && std::fwrite(&pe.wmax, 8, 1, f) == 1 && std::fwrite(&pe.wmin, 8, 1, f) == 1
+                  && std::fwrite(&pe.last, 8, 1, f) == 1;
+                if (!ok) break;
+            }
+        }
+        std::fclose(f);
+        if (!ok || std::rename(tmp.c_str(), xp_path.c_str()) != 0) {
+            std::remove(tmp.c_str());
+        } else {
+            xp_updated = now;
+            xp_last_save = now;
+            xp_dirty.store(false, std::memory_order_relaxed);
+        }
+    }
+    void xp_periodic() const {   // in the engine's turns (the decode's tokens, the request ends): the file, when due
+                                 // and when it changed (an idle profile is never rewritten)
+        if (!xprof_on.load(std::memory_order_relaxed)) return;
+        if (!xp_dirty.load(std::memory_order_relaxed)) return;
+        const uint64_t now = xp_now();
+        const uint64_t base = xp_last_save != 0 ? xp_last_save : xp_started;
+        if (base != 0 && now - base < (uint64_t) xp_save_s) return;
+        xp_save();
+    }
+    void xp_tap(uint32_t il, int eid, double w, uint64_t now) {
+        if (!xp_ready.load(std::memory_order_relaxed)) return;   // (the load's warm-up and measuring: not counted)
+        if (il >= (uint32_t) g.n_layer || eid < 0 || eid >= g.n_expert) return;   // the MTP block never counts here
+        std::lock_guard<std::mutex> lk(xp_mu);
+        XpExpert& pe = xp_stats[(size_t) il * g.n_expert + (size_t) eid];
+        const bool first = pe.act == 0;
+        pe.act += 1;
+        if (xp_phase.load(std::memory_order_relaxed) == 0) pe.pref += 1; else pe.gen += 1;
+        pe.wsum += w;
+        if (first) { pe.wmax = w; pe.wmin = w; } else {
+            if (w > pe.wmax) pe.wmax = w;
+            if (w < pe.wmin) pe.wmin = w;
+        }
+        pe.last = now;
+        xp_dirty.store(true, std::memory_order_relaxed);
+    }
+    void xp_set(bool on) {
+        xprof_on.store(on);
+        if (on && xp_started == 0) xp_started = xp_now();
+        xp_save();   // a state change is persisted at once
+        std::fprintf(stderr, "maya-hy4: expert profiler %s\n", on ? "on" : "off");
+    }
+    void xp_clear() {
+        {
+            std::lock_guard<std::mutex> lk(xp_mu);
+            xp_stats.assign(xp_stats.size(), XpExpert{});
+            xp_tokens = xp_prefill = xp_gen = xp_requests = 0;
+            xp_started = xp_now();
+            xp_updated = xp_started;
+        }
+        xp_save();
+        std::fprintf(stderr, "maya-hy4: expert profiler cleared (the model itself is untouched)\n");
+    }
+    void xp_request_started() {
+        std::lock_guard<std::mutex> lk(xp_mu);
+        ++xp_requests;
+        xp_updated = xp_now();
+        xp_dirty.store(true, std::memory_order_relaxed);
+    }
+    void xp_request(long long prompt_tokens, long long gen_tokens) {
+        std::lock_guard<std::mutex> lk(xp_mu);
+        xp_prefill += (uint64_t) std::max<long long>(0, prompt_tokens);
+        xp_gen += (uint64_t) std::max<long long>(0, gen_tokens);
+        xp_tokens = xp_prefill + xp_gen;
+        xp_updated = xp_now();
+        xp_dirty.store(true, std::memory_order_relaxed);
+    }
+
     // HY4_KV_GROW (opt-in, HY4_KV_GROW=1; one GPU, the latent cache in VRAM - no KV streaming -, no GPU fetch): an
     // indexed layer's latent cache is allocated for the whole context (--max-context), but a conversation uses its first
     // `end` positions.  The rest lends its room to more of the layer's routed experts: the cache and the VRAM experts
@@ -10340,6 +10529,10 @@ struct Model::Impl {
                     }
                     CK(q);
                     break;
+                }
+                if (xprof_on.load(std::memory_order_relaxed)) {
+                    const uint64_t pnow = xp_now();
+                    for (int i = 0; i < T * nu; ++i) xp_tap(l.il, S.h_ids[i], S.h_w[i], pnow);
                 }
                 if (prof) prof_acc[T > W ? " lane: wait for the routes (prompt)" : " lane: wait for the routes (token)"] += now_s() - tw;
             }
@@ -13841,6 +14034,7 @@ Model::~Model() {
     if (m) m->ev_report();
     if (m) m->draft_report();
     if (m && m->prof) m->prof_report();
+    if (m && m->xprof_on.load(std::memory_order_relaxed)) m->xp_save();
 }
 
 // The load, then a warm-up (HY4_NO_WARMUP=1: none): a prompt chunk, a token window and a draft of a fixed token, so
@@ -13855,6 +14049,7 @@ bool Model::load(const Options& o, std::string& err) {
     }
     if (!m->load(o, err)) return false;
     if (o.trial) return true;   // (a drafting trial: its own short warm-up, hy4_main.cpp)
+    m->xp_init();
     // (PR2) --parallel N: the extra conversations' cache sets, after the load's own allocations.  N=1 is a no-op;
     // every path out of the warm-up below (HY4_NO_WARMUP, a token window too short, the ordinary end) calls this,
     // so N>1 never serves with an empty session table.
@@ -14792,6 +14987,16 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
 void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
+void Model::profiler_set(bool on) { m->xp_set(on); }
+void Model::profiler_clear() { m->xp_clear(); }
+void Model::profiler_save() const { m->xp_save(); }
+void Model::profiler_tick() const { m->xp_periodic(); }
+void Model::profiler_phase(bool decode) { m->xp_phase.store(decode ? 1 : 0, std::memory_order_relaxed); }
+void Model::profiler_request_started() { m->xp_request_started(); }
+void Model::profiler_request(long long prompt_tokens, long long gen_tokens) {
+    m->xp_request(prompt_tokens, gen_tokens);
+}
+void Model::profiler_begin() { m->xp_ready.store(true, std::memory_order_relaxed); }
 void Model::idle() {
     // (PR2) N>1: hot_rebalance/grow_set are process-wide and keyed to the bound slot's cursor; a
     // rebalance mid-conversation would move experts under other live slots. Skip it for N>1.
