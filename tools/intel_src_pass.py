@@ -483,19 +483,19 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (6195, 9112),
-             "src/ds4/ds4_model.cu": (1511, 1651, 3197, 7671, 24091, 25815, 25902, 26309, 26740, 26750, 26774, 26899,
-                                      32142, 32719, 33268, 36329, 36662)}
+             "src/ds4/ds4_model.cu": (1513, 1653, 3221, 7696, 24121, 25845, 25932, 26339, 26770, 26780, 26804, 26929,
+                                      32176, 32753, 33302, 36366, 36699)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (2258, 7625, 7996, 8424, 8448, 8645),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (101, 112, 138, 174, 193, 498, 4794, 4934, 6301, 6790, 6818, 7118),
             "src/ds4/ds4_gguf.cu": (1447, 1587),
-            "src/ds4/ds4_model.cu": (2525, 3296, 5598, 5730, 5763, 5777, 5870, 7818, 8006, 8907, 8947, 9006, 9039,
-                                     10515, 12967, 22166, 27053, 27127, 28082, 28171, 32774)}
+            "src/ds4/ds4_model.cu": (2549, 3320, 5622, 5754, 5787, 5801, 5894, 7843, 8031, 8932, 8972, 9031, 9064,
+                                     10540, 12992, 22191, 27083, 27157, 28112, 28201, 32808)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (2841, 5035, 7423, 8677, 12448),
                  "src/hy4/hy4_kernels.cuh": (593,),
-                 "src/hy4/hy4_model.cu": (755, 2721, 5069, 5190, 6907, 7771, 8927, 12782, 12796, 13319, 13478, 13646, 13672),
+                 "src/hy4/hy4_model.cu": (755, 2721, 5069, 5190, 6907, 7771, 8927, 12971, 12985, 13508, 13667, 13839, 13865),
                  "src/hy4/hy4_vision.cu": (427, 456, 768, 797, 811),
                  "src/ds4/ds4_iq.cu": (3, 16, 567, 585, 2150, 2174, 2773, 2785, 2857, 3001, 3030, 3261, 3393, 3817, 3941, 4149, 4153, 4168, 4463, 4573, 4631)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
