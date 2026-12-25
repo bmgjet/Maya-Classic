@@ -146,7 +146,7 @@ class Manifest(unittest.TestCase):
                                                   "maya-m": "Hy4-Flash-Maya-M", "maya-l": "Hy4-Flash-Maya-L"})
         self.assertEqual(maya.HY4_CONTEXTS, [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576])   # (up to the model's 1M)
         self.assertEqual((maya.HY4_MIN_CC, maya.HY4_TESTED_CONTEXT, maya.HY4_MODEL_NAME, maya.HY41_MODEL_NAME),
-                         (70, 32768, "hy4-flash", "hy4.1-flash"))
+                         (70, 262144, "hy4-flash", "hy4.1-flash"))
         self.assertEqual((maya.HY4_SAMPLING, maya.HY4_EFFORT), ({"temperature": 0.9, "top_p": 1.0}, "high"))
         self.assertIn("hy4", maya.FAMILIES)
         self.assertEqual(maya.FAMILY_TITLE["hy4"], "Hy4.1-Flash")
@@ -159,7 +159,7 @@ class Manifest(unittest.TestCase):
         """Hy4.1-Flash manifest points to live shared files and all four published trunks on peasantsmith/Hy4.1-Flash-Maya-GGUF."""
         self.assertEqual(TABLE41["name"], "Hy4.1-Flash")
         self.assertEqual(TABLE41["repo"], "peasantsmith/Hy4.1-Flash-Maya-GGUF")
-        self.assertEqual(TABLE41["revision"], "c57078f21c6e7b34a3a714bf6821a7f74b763d34")
+        self.assertEqual(TABLE41["revision"], "d6f9a0ef1fe3d755888ebb8c3c2ece3e3e753e9d")
         self.assertEqual([k for k in maya.HY41_QUANTS if maya.hy4_published(k)],
                          ["41-maya-xs", "41-maya-s", "41-maya-m", "41-maya-l"])
         self.assertEqual(TABLE41["ngram"], {
@@ -193,6 +193,56 @@ class Manifest(unittest.TestCase):
             self.assertEqual(maya.file_url(v, "mmproj-Hy4.1-Flash.gguf"), base + "vision/mmproj-Hy4.1-Flash.gguf")
             self.assertIsNone(maya.hy4_mtp_entry(quant="41-maya-xs"))
             self.assertIsNone(maya.hy4_dfly2_entry("41-maya-xs"))
+
+    def test_hy41_xs_8gb_layout(self):
+        """Hy4.1-Flash Maya-XS 8GB layout is published, renames .gguf_file to .gguf, and auto-selects on 8 GB GPUs."""
+        self.assertTrue(maya.hy4_published("41-maya-xs", "8gb"))
+        e8 = maya.hy4_entry("41-maya-xs", "8gb")
+        trunk = "Hy4.1-Flash-Maya-XS-8GB-00001-of-00002.gguf"
+        trunk_hub = trunk + "_file"
+        ngram = "Hy4.1-Flash-engram-00002-of-00002.gguf"
+        ngram_hub = ngram + "_file"
+        scales = "Hy4.1-Flash-engram-scales.bf16"
+        self.assertEqual((e8["folder"], e8["dir"], e8["layout"]), ("Maya-XS-8GB", "Hy4.1-Flash-Maya-XS-8GB", "8gb"))
+        self.assertEqual(list(e8["files"]), [trunk, ngram, scales])
+        self.assertEqual(e8["files"][trunk], 43565100064)
+        self.assertEqual(e8["sha256"][trunk], "63dc212300285ae74f78e26cf0b58f0bc9b38b4f3c32f4ec0196beb340f4e02f")
+        self.assertEqual(e8["hub_names"], {trunk: trunk_hub, ngram: ngram_hub})
+        base = f"https://huggingface.co/peasantsmith/Hy4.1-Flash-Maya-GGUF/resolve/{TABLE41['revision']}/"
+        self.assertEqual(maya.file_url(e8, trunk), base + "Maya-XS-8GB/" + trunk_hub)
+        self.assertEqual(maya.file_url(e8, ngram), base + "Engram/" + ngram_hub)
+        self.assertEqual(maya.file_url(e8, scales), base + "Engram/" + scales)
+        self.assertEqual(e8["plan"], {
+            "chunk": 256, "reserve_gb": 0.5, "vram_experts": 0,
+            "need_gib": {"4096": 6.5, "8192": 6.8},
+            "need_gib_q8": {"16384": 7.0, "32768": 7.1},
+        })
+        q = maya.hy4_quant_table("41-maya-xs")
+        f8 = maya.hy4_fit(q, [{"vram_gb": 8.0, "index": 0}], used={0: 600})
+        self.assertEqual((f8["layout"], f8["context"], f8["chunk"], f8["kv"]), ("8gb", 32768, 256, "q8"))
+        self.assertEqual(f8["args"], ["--chunk", "256", "--reserve-gb", "0.5", "--vram-experts", "0"])
+        f12 = maya.hy4_fit(q, [{"vram_gb": 12.0, "index": 0}], used={0: 600})
+        self.assertEqual(f12["layout"], "standard")
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            man = json.loads(json.dumps(TABLE41))
+            t_bytes, n_bytes, s_bytes = b"trunk8gb", b"ngram41", b"scales41"
+            t_sha = hashlib.sha256(t_bytes).hexdigest()
+            n_sha = hashlib.sha256(n_bytes).hexdigest()
+            s_sha = hashlib.sha256(s_bytes).hexdigest()
+            man["quants"]["Hy4.1-Flash-Maya-XS"]["layouts"]["8gb"]["files"] = {
+                "Maya-XS-8GB/" + trunk_hub: [len(t_bytes), t_sha]}
+            man["ngram"] = {"Engram/" + ngram_hub: [len(n_bytes), n_sha]}
+            man["engram_scales"] = {"Engram/" + scales: [len(s_bytes), s_sha]}
+            (d / trunk_hub).write_bytes(t_bytes)
+            (d / ngram_hub).write_bytes(n_bytes)
+            (d / scales).write_bytes(s_bytes)
+            with with_manifest(TABLE, man), patch.object(maya, "rotational", return_value=False):
+                self.assertEqual(maya.hy4_layout_in(d, "41-maya-xs"), "8gb")
+                got = maya.hy4_model_step(args(), d, "41-maya-xs", "8gb")
+                self.assertEqual([p.name for p in got], [trunk, ngram, scales])
+                self.assertTrue((d / trunk).is_file())
+                self.assertTrue((d / ngram).is_file())
 
     def test_exe(self):
         for win, name in ((False, "maya-hy4"), (True, "maya-hy4.exe")):
@@ -422,9 +472,11 @@ class Published(unittest.TestCase):
                     patch.object(maya.S, "gpus", return_value=[card(16)]):
                 picked = maya.choose_hy4_quant(a, {})
             self.assertEqual(Q.shown("hy4", picked), f"Hy4.1-Flash · {want}")
-            self.assertEqual(seen["rows"][0][1], "recommended")
+            self.assertEqual(seen["rows"][seen["default"]][1], "recommended")
+            self.assertEqual([r[0].split(" (")[0] for r in seen["rows"]],
+                             ["Hy4.1-Flash · Maya-XS", "Hy4.1-Flash · Maya-S"])
             self.assertTrue(all(r[0].startswith("Hy4.1-Flash · ") for r in seen["rows"]))
-        # all 4 Hy4.1-Flash sizes published: XS, S, M and L, recommended first; legacy Hy4-Flash hidden from picker
+        # all 4 Hy4.1-Flash sizes published: XS, S, M and L, smallest first; legacy Hy4-Flash hidden from picker
         man41_all = manifest41(only=None)
         for ram, vram, want in ((32.0, 8, "XS"), (64.0, 8, "XS"), (64.0, 12, "XS"), (64.0, 16, "S"), (48.0, 24, "S"),
                                 (64.0, 24, "M"), (96.0, 16, "M"), (96.0, 24, "L"), (128.0, 32, "L"), (128.0, 8, "XS")):
@@ -434,15 +486,35 @@ class Published(unittest.TestCase):
                 picked = maya.choose_hy4_quant(a, {})
                 picked_gb = maya.hy4_entry(picked)["download_gb"]
             self.assertEqual(picked, "41-maya-" + want.lower(), (ram, vram))
+            self.assertEqual([r[0].split(" (")[0] for r in seen["rows"]],
+                             ["Hy4.1-Flash · Maya-XS", "Hy4.1-Flash · Maya-S", "Hy4.1-Flash · Maya-M",
+                              "Hy4.1-Flash · Maya-L"])
             rows = {r[0].split(" (")[0]: r for r in seen["rows"]}
-            self.assertEqual(sorted(rows), ["Hy4.1-Flash · Maya-L", "Hy4.1-Flash · Maya-M", "Hy4.1-Flash · Maya-S",
-                                            "Hy4.1-Flash · Maya-XS"])
-            self.assertEqual(seen["rows"][0][:2], (Q.shown("hy4", picked, picked_gb), "recommended"))
+            self.assertEqual(seen["rows"][seen["default"]][:2], (Q.shown("hy4", picked, picked_gb), "recommended"))
             self.assertIn("for PCs with 56-64 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-XS"][2])
             self.assertIn("for PCs with 68-80 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-S"][2])
             self.assertIn("for PCs with 80-96 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-M"][2])
             self.assertIn("for PCs with 104-128 GB of RAM + VRAM", rows["Hy4.1-Flash · Maya-L"][2])
             self.assertFalse(any("tok/s" in r[2] or "tokens/s" in r[2] for r in seen["rows"]))
+
+    def test_choice_smallest_first_when_l_recommended(self):
+        """choose_hy4_quant lists XS -> S -> M -> L (smallest first) even when L is recommended and default-selected."""
+        seen = {}
+
+        def choose(title, intro, rows, default, auto):
+            seen.update(rows=rows, default=default)
+            return default
+
+        with with_manifest(TABLE, manifest41(only=None)), patch.object(maya, "choose", choose), \
+                patch.object(maya, "mem_gb", return_value=(128.0, 128.0)), \
+                patch.object(maya.S, "gpus", return_value=[card(32)]):
+            picked = maya.choose_hy4_quant(args(), {})
+        self.assertEqual(picked, "41-maya-l")
+        self.assertEqual([r[0].split(" (")[0] for r in seen["rows"]],
+                         ["Hy4.1-Flash · Maya-XS", "Hy4.1-Flash · Maya-S", "Hy4.1-Flash · Maya-M",
+                          "Hy4.1-Flash · Maya-L"])
+        self.assertEqual([r[1] for r in seen["rows"]], [None, None, None, "recommended"])
+        self.assertEqual(seen["default"], 3)
 
 
 class Picker(unittest.TestCase):
@@ -652,7 +724,7 @@ class Amd(unittest.TestCase):
     def test_fit(self):
         with self.on(61):
             fit = maya.hy4_fit(XS, [halo()])
-        self.assertEqual((fit["layout"], fit["context"], fit["vision"], fit["args"]), ("standard", 32768, True, []))
+        self.assertEqual((fit["layout"], fit["context"], fit["vision"], fit["args"]), ("standard", 262144, True, []))
         self.assertAlmostEqual(fit["usable"], 53.0)
         with self.on(64):                                              # (a 20 GB Radeon: the standard layout, pictures)
             fit = maya.hy4_fit(XS, [radeon()])
@@ -767,8 +839,8 @@ class Fit(unittest.TestCase):
             r = self.fit(gib, 0, ram_gb=128)
             self.assertEqual([c for c in r["contexts"] if c not in r.get("streamed", [])], f["contexts"], gib)
             self.assertEqual(self.fit(gib, 0, ram_gb=32).get("streamed"), None, gib)   # (a small RAM: no rows there)
-        f = self.fit(8, ram_gb=64)                         # (an 8 GB card: 32K before; 1M's pooled keys do not fit)
-        self.assertEqual((f["layout"], f["streamed"], f["context"]), ("8gb", [65536, 131072, 262144, 524288], 32768))
+        f = self.fit(8, ram_gb=64)                         # (an 8 GB card: 256K streamed; 1M's pooled keys do not fit)
+        self.assertEqual((f["layout"], f["streamed"], f["context"]), ("8gb", [65536, 131072, 262144, 524288], 262144))
         self.assertIn("error", self.fit(8, ram_gb=64, ctx_wanted=1048576))
         f = self.fit(8, ram_gb=64, ctx_wanted=262144)
         self.assertEqual((f["kv_streaming"], f["kv"], f["args"][-2:]), (True, "q8", ["--kv-streaming", "auto"]))
@@ -841,8 +913,8 @@ class Fit(unittest.TestCase):
         f = self.fit(8, 1024)                              # (a desktop with 1 GB in use: 16K, not 32K)
         self.assertEqual((f["context"], f["contexts"], f["kv"], f["vision"]), (16384, [4096, 8192, 16384], "q8", True))
         self.assertIn("error", self.fit(8, 1024, ctx_wanted=32768))
-        for gib in (12, 16, 24, 32):                       # (cards every context fits with F16 rows: as before)
-            f = self.fit(gib)
+        for gib in (12, 16, 24, 32):                       # (cards where 32K fits with F16 rows: as before)
+            f = self.fit(gib, ctx_wanted=32768)
             self.assertEqual((f["kv"], f["need"]), ("f16", 9.83), gib)
         f = self.fit(10)                                   # (the standard layout on a 10 GB card: 8K was its largest)
         self.assertEqual((f["layout"], f["contexts"], f["kv"]), ("standard", [4096, 8192, 16384, 32768], "q8"))
@@ -870,8 +942,8 @@ class Fit(unittest.TestCase):
         # (no 8-bit rows for a picture's sake any more: 7.9 GB at 32K in F16 fits 8.1 GB)
         f = self.fit(8.5, 400, ctx_wanted=32768, layout="8gb")
         self.assertEqual((f["kv"], f["vision"], f["vision_small"]), ("f16", True, False))
-        for gib in (12, 16, 24, 32):                       # (F16 rows and the largest picture: as before)
-            f = self.fit(gib, 400)
+        for gib in (12, 16, 24, 32):                       # (F16 rows and the largest picture at 32K: as before)
+            f = self.fit(gib, 400, ctx_wanted=32768)
             self.assertEqual((f["layout"], f["kv"], f["vision"], f["vision_small"]), ("standard", "f16", True, False), gib)
         seen = 0
         for gib in (6.5, 7, 8, 8.5, 9, 9.5, 10, 11, 12, 16, 24):
@@ -926,8 +998,8 @@ class Fit(unittest.TestCase):
     def test_larger_cards(self):
         for gib in (12, 16, 24, 32):
             f = self.fit(gib)
-            self.assertEqual((f["layout"], f["context"], f["chunk"], f["args"]), ("standard", 32768, 1024, []), gib)
-            self.assertIn(65536, f["contexts"])                       # (offered; the setup recommends up to 32K)
+            self.assertEqual((f["layout"], f["context"], f["chunk"], f["args"]), ("standard", 262144, 1024, []), gib)
+            self.assertIn(262144, f["contexts"])                      # (offered; the setup recommends up to 256K)
         self.assertEqual(self.fit(24)["contexts"], maya.HY4_CONTEXTS)
 
     def test_6gb_card(self):
@@ -939,13 +1011,13 @@ class Fit(unittest.TestCase):
 
     def test_two_cards(self):
         f = self.fit([card(8), card(8, 1)])
-        self.assertEqual((f["layout"], f["context"], f["args"]), ("standard", 32768, []))
+        self.assertEqual((f["layout"], f["context"], f["args"]), ("standard", 262144, []))
         self.assertAlmostEqual(f["usable"], 16 - 2 * 400 / 1024)
         self.assertIn("2 cards together have", self.fit([card(3), card(3, 1)])["error"])
 
     def test_context_asked(self):
         f = self.fit(24, ctx_wanted=131072)
-        self.assertEqual((f["layout"], f["context"], f["recommended"]), ("standard", 131072, 32768))
+        self.assertEqual((f["layout"], f["context"], f["recommended"]), ("standard", 131072, 262144))
         f = self.fit(8, ctx_wanted=65536)                             # (does not fit: the largest that does)
         self.assertIn("a context of 65536 tokens needs about", f["error"])
         self.assertEqual(f["hint"], "the largest context that fits here: --context 32768")
@@ -972,10 +1044,10 @@ class Fit(unittest.TestCase):
     def test_m_and_l_as_committed(self):
         """Maya-M and Maya-L: the standard layout by their own plans - on a card from 12 GB, the contexts that fit;
         a card of 8 GB is told so before any download (they have no small-card layout)."""
-        for name, at4k in (("M", 9.84), ("L", 9.97)):
+        for name, at4k, want_ctx in (("M", 9.84, 131072), ("L", 9.97, 65536)):
             q = TABLE["quants"]["Hy4-Flash-Maya-" + name]
             fit = maya.hy4_fit(q, [card(12)], used={0: 400})
-            self.assertEqual((fit["layout"], fit["args"], fit["context"], fit["vision"]), ("standard", [], 32768, True))
+            self.assertEqual((fit["layout"], fit["args"], fit["context"], fit["vision"]), ("standard", [], want_ctx, True))
             self.assertAlmostEqual(maya.hy4_fit(q, [card(12)], 4096, used={0: 400})["need"], at4k)
             self.assertEqual(maya.hy4_fit(q, [card(32)], used={0: 0})["contexts"][-1], 1048576)
             small = maya.hy4_fit(q, [card(8)], used={0: 400})
@@ -1009,8 +1081,13 @@ class Fit(unittest.TestCase):
             self.assertEqual(f["context"], 4096)
             self.assertTrue(any(s.startswith("context: 4096 tokens") for s in said))
             self.assertFalse([s for s in said if re.search(r"8.bit|16.bit|F16|q8|--kv", s)], said)
-            f = maya.hy4_fit_step(args(context=65536), {"gpus": [card(24)]}, "maya-xs")
-            self.assertEqual((f["layout"], f["context"]), ("standard", 65536))
+            del said[:]
+            f = maya.hy4_fit_step(args(context=262144), {"gpus": [card(24)]}, "maya-xs")
+            self.assertEqual((f["layout"], f["context"]), ("standard", 262144))
+            self.assertFalse(any("not been run end to end yet" in s for s in said))
+            del said[:]
+            f = maya.hy4_fit_step(args(context=524288), {"gpus": [card(24)]}, "maya-xs")
+            self.assertEqual((f["layout"], f["context"]), ("standard", 524288))
             self.assertTrue(any("not been run end to end yet" in s for s in said))
             with self.assertRaisesRegex(Failed, "needs about 6.5 GB of free VRAM"):
                 maya.hy4_fit_step(args(), {"gpus": [card(6)]}, "maya-xs")
@@ -1568,7 +1645,7 @@ class Steps(unittest.TestCase):
             self.assertEqual(cfg_path.name, "maya-hy4-flash-maya-xs.json")
             self.assertEqual(c["installer"]["layout"], "8gb")             # (the folder's trunk, on a 24 GB card too)
             self.assertEqual(c["installer"]["model_dir"], str(d.resolve()))
-            self.assertEqual(c["args"][:4], ["--pack", str(d.resolve() / "maya-hy4"), "--max-context", "32768"])
+            self.assertEqual(c["args"][:4], ["--pack", str(d.resolve() / "maya-hy4"), "--max-context", "262144"])
             self.assertEqual(c["args"][4:], ["--chunk", "512", "--reserve-gb", "0.5", "--vram-experts", "0"])
         text = "\n".join(map(str, said))
         self.assertIn("the model reads text only", text)              # (no mmproj file in the folder: said)
@@ -2750,7 +2827,8 @@ class Dashboard(unittest.TestCase):
             cfg = hy4_cfg(Path(t))
             self.assertEqual(M.choices(cfg), {"draft": ["auto", "mtp", "none"], "images": False,
                                               "kv": ["auto", "q8", "nvfp4", "rq4"],
-                                              "ablate": {"available": False, "why": "not available for this model"}})
+                                              "ablate": {"available": False,
+                                                         "why": "no refusal direction file for this model (its repo ships none yet)"}})
             s = M.settings_of(cfg)
             self.assertEqual((s["draft"], s["tp"], s["reserve_gb"], s["prefill_chunk"], s["images"]),
                              ("mtp", "auto", None, None, False))
@@ -3149,6 +3227,28 @@ class Q4xCheck(unittest.TestCase):
             self.assertNotIn("HY4_Q4X", c.get("env") or {})
             self.assertEqual(c["installer"]["q4x_calibration"]["result"], "unmeasured")
             self.assertTrue(any("did not finish" in s for s in said))
+
+
+class Hy41AblatePin(unittest.TestCase):
+    def test_hy41_ablate_pin_and_direction_check(self):
+        import numpy as np
+        import ablate_fit as AF
+        self.assertEqual(maya.ABLATE_DIRECTIONS["hy41"], ("Hy4.1-Flash", "peasantsmith/Hy4.1-Flash-Maya-GGUF"))
+        self.assertEqual(maya.ABLATE_HUB_NAMES["hy41"], "Hy4.1-Flash-refusal-direction.bin")
+        self.assertEqual(maya.ABLATE_MANIFESTS["hy41"], maya.HY41_MANIFEST)
+        self.assertEqual(
+            maya.ablate_pin("hy41", "Hy4.1-Flash-refusal-direction.bin"),
+            (
+                "cb09a50e40129a82f3c816da479fc731e294cc32",
+                12736,
+                "b40d8c05ddaacd771729f98278f4a77f51decf7a227080221cb642ec5ecbcdae",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as t:
+            good = AF.write_direction(Path(t) / "good.gguf", np.ones(16), "Hy4.1-Flash", "Maya-XS", 20)
+            other = AF.write_direction(Path(t) / "other.gguf", np.ones(16), "DeepSeek-V4.1-Flash", "Maya-S", 20)
+            self.assertEqual(maya.ablate_direction_check(good, "Hy4.1-Flash"), "")
+            self.assertIn("not Hy4.1-Flash", maya.ablate_direction_check(other, "Hy4.1-Flash"))
 
 
 if __name__ == "__main__":

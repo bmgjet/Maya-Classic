@@ -849,7 +849,7 @@ HY4_Q4_TESTED_CC = 80                              # (the Q4_K_M with its drafts
 # (a Maya quant: every context up to the model's own reach, 1M, that fits the cards' VRAM - hy4_fit; the cache has no
 #  RAM path in this engine yet, so a context is VRAM alone)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
-HY4_TESTED_CONTEXT = 32768                         # (a Maya quant past it: not run end to end yet - said; the setup recommends up to it)
+HY4_TESTED_CONTEXT = 262144                        # (a Maya quant past it: not run end to end yet - said; the setup recommends up to it)
 # (the Q4_K_M: run end to end up to 256K - above what F16 rows fit, the engine's --kv auto keeps a tensor-parallel
 #  group's cache in 8-bit rows; the model's own reach: 1M - HY4_Q4_LONG, offered where the smallest GPU is large
 #  enough for the cache: hy4_q4_contexts)
@@ -5374,9 +5374,10 @@ def import_catalog(models: Path) -> list:
         if m and m.get("files") and all(m["sha256"].values()):
             entry(shown, shown, m)
     for quant in HY4_QUANTS:                           # (the sizes that are uploaded: the trunk and the n-gram table)
-        m = tolerant(hy4_entry, quant) if hy4_published(quant) else None
-        if m:
-            entry(m["dir"], m["dir"], m)
+        for lay in hy4_layouts(hy4_quant_table(quant)):
+            m = tolerant(hy4_entry, quant, lay) if hy4_published(quant, lay) else None
+            if m:
+                entry(m["dir"], m["dir"], m)
     q = tolerant(qwen_entry)
     if q:
         entry(QWEN, QWEN, q)
@@ -6295,13 +6296,16 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
                      "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF"),
                      "nemochonk": ("NemoChonk-Nano-95B-A7B-Preview",
-                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF")}
+                                   "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF"),
+                     "hy41": ("Hy4.1-Flash", "peasantsmith/Hy4.1-Flash-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
-# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's and NemoChonk's are
-# stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control
-# vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's, NemoChonk's, and
+# Hy4.1-Flash's are stored as .bin (the same bytes, a GGUF by content) so the Hub's model box keeps describing the
+# model, not the control vector (the owner's Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf
+# like every other.
 ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin",
-                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin"}
+                    "nemochonk": "NemoChonk-Nano-95B-A7B-Preview-refusal-direction.bin",
+                    "hy41": "Hy4.1-Flash-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -6361,7 +6365,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
 
 
 ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST,
-                    "nemochonk": NEMOCHONK_MANIFEST}
+                    "nemochonk": NEMOCHONK_MANIFEST, "hy41": HY41_MANIFEST}
 
 
 def ablate_pin(key: str, name: str):
@@ -9260,7 +9264,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           r"^ds4: (?!copying experts |experts \d+ / |loading \d)|^ds4 (?:slots|cache):|^maya-ds4:|"
                           r"^(?:prompt|decode): \d+ tokens in |^decode per token:|^decode (?:reads|left out)|^dspark|"
                           # maya-mm3's: where the model went (its --serve start) and each answer's prompt / decode speed
-                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^maya-ling:|^ling |"
+                          r"^maya-mm3:|^maya mm3 serve: (?:prompt|DSpark) |^maya-hy4:|^hy4 |^maya-ling:|^ling |"
                           # maya-qwen4moe's and maya-nemochonk's: where the model went and each answer's prompt / decode speed
                           r"^maya-qwen4moe:|^qwen4moe serve: |^maya-nemochonk:|^nemochonk serve: |"
                           # the Monitor's GPU readings: a reading that failed, a reader that stopped and why
@@ -13461,7 +13465,10 @@ def hy4_layout_in(d: Path, quant: str) -> str | None:
     was = read_json(hy4_manifest_path(quant)).get("was") or {}
     for name, lay in hy4_layouts(hy4_quant_table(quant)).items():
         for rel, (size, _) in lay["files"].items():
-            for n in [hy4_local_name(rel)] + list(was.get(hy4_local_name(rel)) or []):
+            loc = hy4_local_name(rel)
+            hub = Path(rel).name
+            names = [loc] + ([hub] if hub != loc else []) + list(was.get(loc) or [])
+            for n in names:
                 f = Path(d) / n
                 if f.is_file() and f.stat().st_size == size:
                     return name
@@ -13490,7 +13497,7 @@ def choose_hy4_quant(a, prev: dict) -> str:
     total, _ = mem_gb()
     m = {k: hy4_entry(k) for k in keys}
     rec = fit_recommendation({k: m[k]["memory_gb"] for k in keys}, setup_gpus(a), total) if keys else None
-    order = sorted(keys, key=lambda k: k != rec)
+    order = sorted(keys, key=lambda k: m[k]["download_gb"])
     default = before if before in order else rec if rec in order else order[0]
     rows = [(Q.shown("hy4", k, m[k]["download_gb"]), "recommended" if k == rec else None,
              f"Maya's quant: {hy4_quant_table(k).get('about', 'GGUF')}; " + hy4_for_pcs(k, m[k]["memory_gb"]))
@@ -13551,9 +13558,11 @@ def hy4_model_step(a, d: Path, quant: str, layout: str = HY4_STANDARD, models: P
             ngram = d / alt
             files = [d / n for n in m["files"]]
             break
-    for f in files:   # (a folder filled before the files' names carried their quant type: the same file, linked)
-        if not f.exists() and was.get(f.name):
-            link_published(f, m["files"][f.name], m["sha256"][f.name], [d / o for o in was[f.name]])
+    hub_names = m.get("hub_names") or {}
+    for f in files:   # (a folder filled before the files' names carried their quant type, or with Hub .gguf_file names: linked)
+        alts = list(was.get(f.name) or []) + ([hub_names[f.name]] if f.name in hub_names else [])
+        if not f.exists() and alts:
+            link_published(f, m["files"][f.name], m["sha256"][f.name], [d / o for o in alts])
     for sname in (m.get("shared") or [ngram.name]):
         sf = d / sname
         if not sf.exists() and models is not None and sname in m["files"]:
@@ -14538,6 +14547,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the DFly2 drafter)")
     cfg_path = write_config_hy4(a, pc, meta, pack, fit["context"], models, d, drafting, quant, fit, pictures,
                                 drafter, extra)   # 8
+    if hy4_is_41(quant):
+        ablate_step(cfg_path, "hy41", models, a)
     if measure_now:
         speed_calibration(cfg_path, measure_asked(a))
     return cfg_path
