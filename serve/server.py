@@ -4746,6 +4746,69 @@ class Service:
         except OSError:
             return None
 
+    def disk_stats(self) -> dict | None:
+        """The NVMe's lifetime SMART gauges for the Monitor: total read and write, power-on hours, power cycles, wear
+        and temperature - the drive's own counters, persistent across boots - plus this boot's reads and the recent
+        rate from the cron's five-minute history (/var/lib/nvme-smart/history.csv).  Cached for 15 s: the Monitor
+        polls every second and a SMART read is a subprocess."""
+        import glob
+        import subprocess
+        now = time.time()
+        cache = getattr(self, "_disk_cache", None)
+        if cache and now - cache[0] < 15.0:
+            return cache[1]
+        out = None
+        try:
+            dev = next(iter(sorted(glob.glob("/dev/nvme[0-9]"))), None)
+            nvme = shutil.which("nvme") or "/usr/sbin/nvme"
+            if dev:
+                s = subprocess.run([nvme, "smart-log", dev], capture_output=True, text=True, timeout=6).stdout
+
+                def num(label):
+                    for line in s.splitlines():
+                        if line.startswith(label):
+                            mt = re.search(r":\s*(\d+)", line)
+                            if mt:
+                                return int(mt.group(1))
+                    return None
+
+                r_u = num("Data Units Read")
+                w_u = num("Data Units Written")
+                out = {"dev": dev,
+                       "read_tb": r_u * 512000 / 1e12 if r_u is not None else None,
+                       "write_tb": w_u * 512000 / 1e12 if w_u is not None else None,
+                       "power_on_hours": num("power_on_hours"), "power_cycles": num("power_cycles"),
+                       "pct_used": num("percentage_used"), "temp_c": num("temperature"),
+                       "critical_warning": num("critical_warning"), "media_errors": num("media_errors"),
+                       "unsafe_shutdowns": num("unsafe_shutdowns")}
+                try:
+                    ic = subprocess.run([nvme, "id-ctrl", dev], capture_output=True, text=True, timeout=6).stdout
+                    for line in ic.splitlines():
+                        if line.startswith("mn"):
+                            out["model"] = line.split(":", 1)[1].strip()
+                            break
+                except Exception:
+                    pass
+                try:
+                    hist = Path("/var/lib/nvme-smart/history.csv").read_text().strip().splitlines()
+                    boot = now - float(Path("/proc/uptime").read_text().split()[0])
+                    base = next((l.split(",") for l in hist if len(l.split(",")) >= 3
+                                 and float(l.split(",")[1]) >= boot), None)
+                    if base and r_u is not None:
+                        out["since_boot_tb"] = (r_u - int(base[2])) * 512000 / 1e12
+                    if len(hist) >= 2:
+                        a, b = hist[-2].split(","), hist[-1].split(",")
+                        dt = float(b[1]) - float(a[1])
+                        if dt > 0:
+                            out["rate_mbs"] = (int(b[2]) - int(a[2])) * 512000 / dt / 1e6
+                    out["samples"] = len(hist)
+                except Exception:
+                    pass
+        except Exception:
+            out = None
+        self._disk_cache = (now, out)
+        return out
+
     def report(self) -> str:
         """A plain-text report for an issue (the dashboard's Copy report): versions, this PC, the engine's facts, the
         run config without its secrets, and the engine log's telling lines."""
@@ -5026,6 +5089,7 @@ class Service:
                 "requests_kept": len(hist), "totals": totals, "loop_guard": guard, "hardware": hw,
                 "hardware_static":
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
+                "disk": self.disk_stats(),
                 "savings": self.savings.summary() if self.savings is not None else None}
 
     @staticmethod

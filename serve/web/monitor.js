@@ -91,6 +91,11 @@ function Throughput({m}) {
   // the highest Decode and prefill figures since Maya started - live or a finished answer's (the server's, kept as each
   // reading beats it; from 32 tokens on: a few tokens' speed says little)
   const peak = m.totals && m.totals.peak_decode, peakP = m.totals && m.totals.peak_prefill;
+  // (the drive's own SMART counters - /metrics disk: lifetime read/write, power-on hours, wear - and this boot's reads)
+  const dk = m.disk || {};
+  const dkNotes = [dk.power_cycles != null ? `${fmt(dk.power_cycles)} cycles` : null,
+                   dk.pct_used != null ? `${fmt(dk.pct_used)}% worn` : null,
+                   dk.temp_c != null ? `${fmt(dk.temp_c)} °C` : null].filter(Boolean);
   const at = (p) => { const w = p && new Date(p.time * 1000); return w ? w.toLocaleString([], new Date().toDateString() === w.toDateString()
     ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : ""; };
   // (as v1.1.52: the two figures side by side over one chart - decode the area and line, prefill the dashed line)
@@ -125,6 +130,8 @@ function Throughput({m}) {
         <span class="stat__value num">${spec.state === "kept" ? spec.short : spec.state === "off" ? "off" : "–"}</span>
         ${spec.state === "none" || spec.state === "off" ? null : html`<span class="stat__note">${drafterName(spec.name)}${spec.state === "kept" ? " · drafts kept" : ""}</span>`}
         ${spec.state === "kept" && spec.detail ? html`<span class="stat__note num">${spec.detail}</span>` : null}</div>
+      <div class="stat" title=${dk.dev ? `The drive's own SMART counters, which persist across boots${dk.model ? ` (${dk.model})` : ""}: its whole life's total reads; the note counts this boot and the recent rate` : "The NVMe's lifetime SMART read total"}><span class="stat__label">Drive read</span><${Num} v=${dk.read_tb != null ? fmt(dk.read_tb, 1) : null} unit="TB"/>${dk.since_boot_tb != null ? html`<span class="stat__note">${fmt(dk.since_boot_tb, 2)} TB this boot${dk.rate_mbs != null ? ` · ${fmt(dk.rate_mbs, 0)} MB/s` : ""}</span>` : null}</div>
+      <div class="stat" title="Power-on hours, cycles, wear and temperature - the drive's own SMART counters"><span class="stat__label">Power on</span><${Num} v=${dk.power_on_hours != null ? fmt(dk.power_on_hours) : null} unit="h"/>${dkNotes.length ? html`<span class="stat__note">${dkNotes.join(" · ")}</span>` : null}</div>
     </div>
   </section>`;
 }
