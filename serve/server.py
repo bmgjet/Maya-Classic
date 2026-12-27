@@ -4155,11 +4155,16 @@ class Service:
         return req
 
     def close_for_restart(self):
-        """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
+        """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first.
+        The engine's stopping method is stop(), not close() - without the fallback the engine was orphaned by the
+        restart exit still holding its GPU memory, and the model starting next ran out of VRAM loading over it."""
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
-                if part is not None and hasattr(part, "close"):
-                    part.close()
+                if part is None:
+                    continue
+                closer = getattr(part, "close", None) or getattr(part, "stop", None)
+                if closer is not None:
+                    closer()
             except Exception as e:  # noqa: BLE001 - ending anyway
                 print(f"[maya] stopping {type(part).__name__}: {e}", flush=True)
 
@@ -4609,6 +4614,29 @@ class Service:
         print(f"[maya] {p.name} is the model to start" + (": Maya starts again with it" if restarts else
               " next (a start without --config picks it)"), flush=True)
         return {"to": p.name, "model": cfg.get("model_name") or "", "restarts": restarts}
+
+    def force_reload(self, name) -> dict:
+        """The Models page's Force reload: Maya closes completely - its systemd services are stopped so nothing
+        starts it again, every Maya process is killed and the GPU's memory is verified free - and then `name` is
+        started fresh, outside any service.  A detached helper (tools/maya-force-reload.py) does the work and
+        reports each step to /tmp/maya-force-reload-status.json, which the server that comes up serves at
+        /api/reload-status: the page sees how far it got and why a load failed, instead of silence."""
+        p = self._model_path(name)
+        cfg = models.read(p)
+        why = models.missing(cfg)                        # (maya.py would stop at it: no model would run)
+        if why:
+            raise ValueError(f"{p.name} cannot start: {why} - run the setup again to repair it")
+        self._restart_busy()
+        _, port = getattr(self, "listen", None) or ("127.0.0.1", 8080)
+        port = port or 8080
+        helper = Path(__file__).resolve().parent.parent / "tools" / "maya-force-reload.py"
+        if not helper.is_file():
+            raise ValueError(f"{helper} is missing: the force reload helper is not in the repo")
+        devnull = open(os.devnull, "ab")                 # noqa: SIM115 - the helper is detached: it outlives this server
+        subprocess.Popen([sys.executable, str(helper), "--config", str(p.resolve()), "--port", str(port)],
+                         cwd=str(ROOT), stdout=devnull, stderr=devnull, start_new_session=True)
+        print(f"[maya] force reload: closing Maya completely and starting {p.name} fresh", flush=True)
+        return {"started": True, "to": p.name, "model": cfg.get("model_name") or "", "port": port}
 
     def delete_model(self, name, files: bool = False, dry_run: bool = False, then=None) -> dict:
         """The Models page's Delete: the config `name` off the list (models.delete), with `files` what its setup
@@ -8645,6 +8673,15 @@ def make_handler(svc: Service):
             elif path == "/api/thinking-budget":
                 if self._authorized():
                     self._json(200, svc.think_budget_info())
+            elif path == "/api/reload-status":
+                # the force reload helper's report: the Models page polls it through the server that comes up,
+                # since the one that started the reload is gone by then
+                try:
+                    st = json.loads(Path("/tmp/maya-force-reload-status.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    st = {"state": None}
+                self._json(200, st)
+                return
             elif path == "/api/port":
                 # the dashboard's Port: where the server listens, and whether a new one applies at once
                 if self._authorized():
@@ -8921,7 +8958,8 @@ def make_handler(svc: Service):
                         return
                     self._json(200, {"check_updates": on})
                     return
-                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete", "/api/models/leftovers"):
+                if path in ("/api/models/settings", "/api/models/switch", "/api/models/delete",
+                            "/api/models/leftovers", "/api/models/force-reload"):
                     self._models(path.rsplit("/", 1)[1])
                     return
                 if path == "/api/savings/reset":
@@ -9163,6 +9201,8 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
                     out = svc.switch_model(req.get("file"))
+                elif what == "force-reload":
+                    out = svc.force_reload(req.get("file"))
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))

@@ -92,6 +92,21 @@ async function watchRestart(r) {
     } catch (e) { h = null; }
     if (!h) { down = true; continue; }
     if (down && h.status === "ok") {                   // back: the page starts over with the model that runs now
+      let taken = true;
+      if (r.file) {
+        try {
+          const d = await api("api/models");
+          const run = (d.models || []).find((x) => x.running);
+          if (run && run.file && run.file !== r.file) taken = false;
+        } catch (e) { /* (can't tell: let the page reload and show what runs) */ }
+      }
+      if (!taken) {
+        MS.restart = null; emit();
+        toast("error", `Switch to ${r.name} didn't take`,
+          "A different model is running now - the one you picked probably failed to load (GPU memory?). " +
+          "Check its log, or use Force reload on it.", 30000);
+        return;
+      }
       toast("success", r.why === "switch" ? `${r.name} is running` : "Maya is back", "Reloading the page…", 3000);
       setTimeout(() => location.reload(), 900);
       return;
@@ -99,6 +114,50 @@ async function watchRestart(r) {
   }
   MS.restart = null;
   emit();
+  toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
+}
+
+// ------------------------------------------------------------------ the force reload (close Maya completely, load this one fresh)
+async function forceReload(m) {
+  const ok = await confirmDialog(`Force reload ${titleOf(m)}?`,
+    `<p>Maya closes <b>completely</b>: its services are stopped, every Maya process is killed and the GPU's memory ` +
+    `is verified free - then <b>${esc(titleOf(m))}</b> loads fresh. That takes a few minutes; the page follows along ` +
+    `and reconnects when the model is back. Chats and settings stay.</p>`,
+    "Force reload");
+  if (!ok) return;
+  try {
+    await api("api/models/force-reload", {method: "POST", body: {file: m.file}});
+  } catch (e) {
+    toast("error", "The force reload did not start", e.message, 8000);
+    return;
+  }
+  watchForceReload(m);
+}
+
+async function watchForceReload(m) {
+  MS.restart = {why: "switch", file: m.file, name: titleOf(m)};
+  emit();
+  for (let i = 0; i < 900; i++) {                      // (30 minutes: the closing, a big model's first load, the engine's measuring)
+    await new Promise((ok) => setTimeout(ok, 2000));
+    let st = null;
+    try {
+      const res = await fetch("api/reload-status", {cache: "no-store"});
+      st = res.ok ? await res.json() : null;
+    } catch (e) { st = null; }                         // (the server that started this is gone: waiting for the one that comes up)
+    if (!st || !st.state) continue;
+    if (st.state === "ready") {
+      MS.restart = null; emit();
+      toast("success", `${titleOf(m)} is running`, "Force reload done — reloading the page…", 3000);
+      setTimeout(() => location.reload(), 900);
+      return;
+    }
+    if (st.state === "failed") {
+      MS.restart = null; emit();
+      toast("error", `Force reload failed: ${titleOf(m)}`, st.error || "the model did not come up", 30000);
+      return;
+    }
+  }
+  MS.restart = null; emit();
   toast("error", "Maya is not back yet", "The terminal it runs in shows why. This page reconnects when it is.", 30000);
 }
 
@@ -1333,6 +1392,9 @@ function Card({m}) {
         ${m.running ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${() => showView("monitor")}><${Icon} name="activity" sm/>Monitor</button>` : null}
         ${m.running && MS.data.can_unload && !r ? html`<button type="button" class="btn btn--ghost btn--sm" disabled=${!!MS.loadBusy}
           onClick=${() => loadOrUnload(MS.data.loaded ? "unload" : "load")}><${Icon} name=${MS.data.loaded ? "stop" : "refresh"} sm/>${MS.data.loaded ? "Unload" : "Load"}</button>` : null}
+        ${!r && !MS.loadBusy ? html`<button type="button" class="btn btn--ghost btn--sm"
+          title="Close Maya completely - services stopped, processes killed, GPU memory verified free - then load this model fresh"
+          onClick=${() => forceReload(m)}><${Icon} name="refresh" sm/>Force reload</button>` : null}
         <button type="button" class=${`btn btn--ghost btn--sm${sheet === "engine" ? " is-on" : ""}`} aria-haspopup="dialog" disabled=${!m.ok}
           onClick=${() => openSheet(m, "engine")}><${Icon} name="sliders" sm/>Engine settings</button>
         <button type="button" class=${`btn btn--ghost btn--sm${sheet === "overview" ? " is-on" : ""}`} aria-haspopup="dialog"
