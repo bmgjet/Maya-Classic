@@ -1775,7 +1775,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                     break;
                 }
                 ++d_acc;
-                if (in.stop.load()) {
+                if (stopped(in)) {
                     finish = "cancel";
                     more = false;
                     break;
@@ -1797,7 +1797,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                     break;
                 }
                 ++d_acc;
-                if (in.stop.load()) {
+                if (stopped(in)) {
                     finish = "cancel";
                     more = false;
                     break;
@@ -1823,7 +1823,7 @@ static DecodeRound decode_round(ConvState& cs, hy4::Model& m, Lines& in, std::ve
                     break;
                 }
                 ++d_acc;
-                if (in.stop.load()) {
+                if (stopped(in)) {
                     finish = "cancel";
                     more = false;
                     break;
