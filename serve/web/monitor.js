@@ -80,6 +80,18 @@ function Throughput({m}) {
               : last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null)
     : null;
   const pwhat = live.state === "reading" ? "reading now" : pk && pk.label ? pk.label : gen ? "this request" : last ? "last request" : "waiting";
+  // cache: the whole prompt per second - the tokens read AND the ones the conversation cache restored - the pace
+  // the prompt phase actually ran at.  Prefill counts only what was read; when the cache held most of the prompt
+  // Prefill is small and Cache is large, and the two together say where the prompt came from.
+  let cache = null, creuse = null, ctotal = null;
+  if (live.state === "reading" && live.prompt_read != null && live.prompt_ms) {
+    cache = live.prompt_read / (live.prompt_ms / 1000);
+    creuse = live.prompt_reused; ctotal = live.prompt_total;
+  } else if (last && last.prompt_ms > 0 && last.prompt_tokens > 0) {
+    cache = last.prompt_tokens / (last.prompt_ms / 1000);
+    creuse = last.reused; ctotal = last.prompt_tokens;
+  }
+  const cwhat = live.state === "reading" ? "reading now" : gen ? "this request" : last ? "last request" : "waiting";
   const fresh = tn && tn.time && Date.now() / 1000 - tn.time <= 30;
   // (the time a token takes at the Decode figure beside it - one answer: its own rate's; several at once, the engine's
   //  step time: their total rate is not one answer's pace)
@@ -112,6 +124,10 @@ function Throughput({m}) {
         <div class="speed__row"><span class="speed__mid num">${prefill == null ? "–" : fmt(prefill)}<small>tok/s</small></span>
           <span class="speed__peak num" title=${peakP ? `The highest prefill speed since Maya started: ${fmt(peakP.tok_s, 1)} tok/s at ${at(peakP)}, ${fmt(peakP.tokens)} tokens read. Live rates and finished prompts count, from 32 tokens on.`
               : "The highest prefill speed since Maya started. Live rates and finished prompts count, from 32 tokens on."}>Peak ${peakP ? `${fmt(peakP.tok_s, 1)} tok/s` : "–"}</span></div></div>
+      <div class="speed" title="The whole prompt per second - the tokens read AND the ones restored from the conversation cache - the pace the prompt phase ran at. Prefill counts only what was read: when the cache held most of the prompt, Prefill is small and Cache is large.">
+        <span class="speed__label"><i class="key key--dash"></i>Cache · ${cwhat}</span>
+        <div class="speed__row"><span class="speed__mid num">${cache == null ? "–" : fmt(cache)}<small>tok/s</small></span>
+          ${creuse != null && creuse > 0 && ctotal != null ? html`<span class="speed__peak num">${fmt(creuse)} of ${fmt(ctotal)} from cache</span>` : null}</div></div>
     </div>
     <div class=${`spark-wrap${a || b ? "" : " is-empty"}`}>
       <svg class="spark spark--hero" viewBox="0 0 100 32" preserveAspectRatio="none" aria-hidden="true">

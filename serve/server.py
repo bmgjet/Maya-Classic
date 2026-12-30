@@ -5089,6 +5089,7 @@ class Service:
                 "tok_s_window_s": RATE_WINDOW_S if state == "generating" else None}
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress[0], progress[1]
+            live["prompt_ms"] = progress[3] if len(progress) > 3 else None
         # the prompt the conversation cache already held (the Monitor's Context bar), from the engine's PP lines
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         # one entry per request in the server now (the Monitor's bars): each its own state - reading its prompt,
