@@ -36,7 +36,7 @@ Setup checks your PC, suggests a model that fits and asks before it downloads an
 
 [Agnes-3.1-Pro](https://huggingface.co/Agnes-AI/Agnes-3.1-Pro) runs on Maya's Qwen4 engine. The speed work targets one NVIDIA card with the rest of the model in system RAM.
 
-Measured on an RTX 3090 24 GB, Ryzen 7 5800X3D and 125 GB of RAM, with the 67G GGUF, 512K context and an 8-bit cache:
+Measured on an RTX 3090 24 GB, Ryzen 7 5800X3D and 125 GB of RAM, with the [67G GGUF](https://huggingface.co/Me-Daniel/Agnes-3.1-Pro-GGUF), 512K context and an 8-bit cache:
 
 | | Before | Now |
 | --- | ---: | ---: |
@@ -59,7 +59,12 @@ The tuned version answered 20 of 20 short test questions correctly and found all
 
 ### Set it up
 
-You need the model as GGUF files in one folder, with its `mmproj` file if you want pictures. It was tested with a three-part GGUF of about 97 GB in total, and it needs about 128 GB of RAM with a 24 GB card.
+Download these files from [Me-Daniel/Agnes-3.1-Pro-GGUF](https://huggingface.co/Me-Daniel/Agnes-3.1-Pro-GGUF) into one folder (98 GB in total):
+
+- the three `Agnes-3.1-Pro-67G-...gguf` parts
+- `mmproj-Agnes-3.1-Pro-BF16.gguf`, for pictures
+
+The numbers above come from a PC with 125 GB of RAM and a 24 GB card. They were measured with the first upload of the 67G file; its author has since replaced it with a slightly more accurate one of the same size. The smaller 46G version in the same place has not been tested with Maya-Classic.
 
 ```sh
 ./setup.sh --setup --model-dir /path/to/Agnes-3.1-Pro \
@@ -93,7 +98,7 @@ Everything Project Maya 1.2.48 supported is still here. Apart from Agnes-3.1-Pro
 
 | Model | Size from | Pictures | Runs on |
 | --- | ---: | --- | --- |
-| **Agnes-3.1-Pro** (your own GGUF) | 97 GB tested | yes | NVIDIA (tested) |
+| **Agnes-3.1-Pro** ([67G GGUF](https://huggingface.co/Me-Daniel/Agnes-3.1-Pro-GGUF)) | 98 GB | yes | NVIDIA (tested) |
 | DeepSeek-V4.1-Flash-1214 | 283 GB | yes | NVIDIA, AMD, Intel Arc (preview) |
 | DeepSeek-V4.1-Flash-1017 | 277 GB | yes | NVIDIA, AMD |
 | GLM-5.3 | 170 GB | no | NVIDIA, AMD |
