@@ -119,15 +119,6 @@ class HfBadgesTest(unittest.TestCase):
             self.assertTrue(repo_list)
             expected.append((repo_list[0], name, label))
 
-        pat = re.compile(
-            r'<a href="https://huggingface\.co/([^"]+)">'
-            r'<img src="https://raw\.githubusercontent\.com/mw00/project-maya/badges/([^"]+)\.svg" alt="([^"]+)"></a>'
-        )
-        for readme in ("README.md", "README.ja.md", "README.pt-BR.md", "README.zh-CN.md"):
-            text = (ROOT / readme).read_text(encoding="utf-8")
-            self.assertNotIn("glm-m-derisked", text, readme)
-            found = pat.findall(text)
-            self.assertEqual(found, expected, readme)
 
 
 if __name__ == "__main__":

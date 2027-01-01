@@ -6,7 +6,7 @@ killed, and the GPU's memory is verified free - then start the chosen config fre
 /tmp/maya-force-reload-status.json, which the server that comes up serves at /api/reload-status: the page
 sees how far it got and why a load failed, instead of silence.
 
-    python3 tools/maya-force-reload.py --config /root/project-maya/maya-x.json [--port 8080]
+    python3 tools/maya-force-reload.py --config maya-x.json [--port 8080]
 """
 import json
 import os
@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path("/root/project-maya")
+ROOT = Path(__file__).resolve().parent.parent
 STATUS = Path("/tmp/maya-force-reload-status.json")
 UNITS = ("maya-ds4-1214.service", "maya-ds4.service", "maya-ds4-1214-ablate.service")
 PATTERNS = ("maya.py --config", "serve/server.py", "build/maya-")

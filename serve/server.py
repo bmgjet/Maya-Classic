@@ -1810,12 +1810,12 @@ class StrataEngine:
         for line in reversed(tail.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
-                        "line: " + line.strip() + " - please report it at github.com/mw00/project-maya/issues.")
+                        "line: " + line.strip() + " - please report it at github.com/bmgjet/Maya-Classic/issues.")
             if "a GPU's state is unknown" in line:
                 return ("The engine stopped itself because a GPU took a fault inside a kernel (an illegal address or "
                         "the like), after which that GPU's state is lost; a fresh engine starts with the next request. "
                         "Its log line: " + line.strip() + " - the lines above it name the GPU and the error; please "
-                        "report it at github.com/mw00/project-maya/issues.")
+                        "report it at github.com/bmgjet/Maya-Classic/issues.")
         rc = getattr(getattr(self, "proc", None), "returncode", None)
         rc_s = format_exit_code(rc)
         if rc in (-2, -15) or (isinstance(rc, int) and (rc >= 0x80000000 or rc < -64) and (rc & 0xFFFFFFFF) == 0xC000013A):
@@ -1827,21 +1827,21 @@ class StrataEngine:
             return ("The engine aborted (SIGABRT): a check inside it or inside a library it calls (the GPU's runtime) "
                     "failed - not a lack of RAM; a fresh engine starts with the next request. "
                     + (f"Its log line: {hit[:600]} - please" if hit else "The lines above in its log name it; please")
-                    + " report it at github.com/mw00/project-maya/issues.")
+                    + " report it at github.com/bmgjet/Maya-Classic/issues.")
         if rc in (-11, 3221225477, -1073741819):   # (#1533: SIGSEGV, Windows' 0xC0000005 - definitive crash beats earlier log lines)
             kind = "a segmentation fault (SIGSEGV)" if rc == -11 else "an access violation (0xC0000005)"
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
             return (f"The engine crashed with {kind} - a bug, not a lack of RAM; a fresh engine starts with the "
                     "next request. "
                     + (f"Its last log line: {hit[:600]} - please" if hit else "No trailing error line was written to its log. Please")
-                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    + " report it at github.com/bmgjet/Maya-Classic/issues with its log, the model, the settings and "
                     "maya-report.txt.")
         if isinstance(rc, int) and (rc in (-4, -5, -7, -8, -3) or ((rc >= 0x80000000 or rc < -64) and (rc & 0xFFFFFFFF) >= 0xC0000000)):
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
             return (f"The engine crashed with exit code {rc_s} - a bug or runtime fault, not a lack of RAM; a fresh "
                     "engine starts with the next request. "
                     + (f"Its last log line: {hit[:600]} - please" if hit else "No trailing error line was written to its log. Please")
-                    + " report it at github.com/mw00/project-maya/issues with its log, the model, the settings and "
+                    + " report it at github.com/bmgjet/Maya-Classic/issues with its log, the model, the settings and "
                     "maya-report.txt.")
         if rc == 1:   # (#1306: terminal engine diagnostic takes priority over any earlier warning)
             hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
@@ -1852,7 +1852,7 @@ class StrataEngine:
                             "using the GPU, or lower --max-context.")
                 return ("The engine stopped itself with an error (exit code 1), not for a lack of RAM; a fresh engine starts with "
                         f"the next request. Its log line: {hit[:600]} - please report it at "
-                        "github.com/mw00/project-maya/issues.")
+                        "github.com/bmgjet/Maya-Classic/issues.")
         if rc != -9:   # (#1912: explicit GPU VRAM OOM is not a system RAM kill; SIGKILL -9 stays Linux's RAM OOM killer)
             oom = gpu_oom_line(tail)
             if oom:

@@ -4,6 +4,23 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## Maya-Classic - 2027-01-02
+
+Maya-Classic continues Project Maya 1.x from v1.2.48, independently of the original project.
+
+*Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya*
+
+### Agnes-3.1-Pro (`maya-qwen4moe`)
+- **Support.** Recognises its chat template and maps the thinking levels to the ones it accepts.
+- **Faster prompt reading with experts in RAM.** Experts are staged into VRAM in batches, attention has a fast path for more than 8 query heads per key/value head, and the KV cache planner runs on several threads.
+- **Faster writing with experts in RAM.** Decode steps gather the selected experts into VRAM first.
+- **Fewer SSD reads.** Expert swaps of GGUF models read the outgoing expert back from VRAM instead of the file when `MAYA_Q4_GPU_DROP_MMAP=1`.
+- **`tools/keep-ple-in-ram.py`.** Optional: locks the lookup table in RAM while Maya runs.
+
+### Server and web page
+- Expert Profiler page, more sensors, power and cost figures, hardware limits and Force reload.
+- Problem reports go to this repository.
+
 ## v1.2.48 - 2026-12-29
 
 **Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** now frees GPU memory for the vision encoder only while an image is being processed and restores experts back to GPU memory immediately afterwards, keeping more experts on the GPU for text generation on tight-VRAM cards.

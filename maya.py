@@ -1926,11 +1926,11 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: boo
         if rdna2:
             warn(f"{', '.join(rdna2)} (RDNA 2) is experimental: it builds and has the portable kernels, but Maya has "
                  "not been validated on such a card yet - please report how it goes in an issue "
-                 "(https://github.com/mw00/project-maya/issues)")
+                 "(https://github.com/bmgjet/Maya-Classic/issues)")
         if rdna4:
             warn(f"{', '.join(rdna4)} (RDNA 4) is experimental: it builds with the RDNA 4 kernels, but Maya has "
                  "not been validated on such a card yet - please report how it goes in an issue "
-                 "(https://github.com/mw00/project-maya/issues)")
+                 "(https://github.com/bmgjet/Maya-Classic/issues)")
     select_build_backend("hip")
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in (usable if compare_layout else chosen)}),
             "rocm": str(root), **({"ds4_layout": usable} if compare_layout else {}),
