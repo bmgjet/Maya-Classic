@@ -40,14 +40,16 @@ Measured on an RTX 3090 24 GB, Ryzen 7 5800X3D and 125 GB of RAM, with the [67G 
 
 | | Before | Now |
 | --- | ---: | ---: |
-| Reading a 3,256-token test prompt | 65-68 tokens/s | **943 tokens/s** |
-| Reading 9K-29K-token test prompts | not measured | **1,440-1,540 tokens/s** |
+| Reading a 3,256-token test prompt | 65-68 tokens/s | **932 tokens/s** |
+| Reading 9K-29K-token test prompts | not measured | **1,430-1,540 tokens/s** |
 | Reading real documents (10K-14K tokens) | not measured | **780-950 tokens/s** |
-| Writing, same coding prompt | 15.0-15.4 tokens/s | **20.1 tokens/s** |
+| Writing, same coding prompt | 15.0-15.4 tokens/s | **19.7 tokens/s** |
 | Writing, normal chat questions | not measured | **23-25 tokens/s** |
-| Two chats at once, total time | 47 s | **13.7 s** |
+| Two chats at once, total time | 47 s | **13.6 s** |
 
 The tuned version answered 20 of 20 short test questions correctly and found all six codes hidden in a 29K-token prompt. Wording can differ slightly from the untuned engine because some steps round differently. Prompts above about 34K tokens have not been tested.
+
+**Keep thinking on.** With thinking turned off, Agnes sometimes ignores a short question and just introduces itself, even as a different AI model. This happened in 2 of 31 test questions, and equally often with the earlier model file and with the original engine. With thinking on, the affected questions were all answered properly.
 
 ### What was changed
 
@@ -64,7 +66,7 @@ Download these files from [Me-Daniel/Agnes-3.1-Pro-GGUF](https://huggingface.co/
 - the three `Agnes-3.1-Pro-67G-...gguf` parts
 - `mmproj-Agnes-3.1-Pro-BF16.gguf`, for pictures
 
-The numbers above come from a PC with 125 GB of RAM and a 24 GB card. They were measured with the first upload of the 67G file; its author has since replaced it with a slightly more accurate one of the same size. The smaller 46G version in the same place has not been tested with Maya-Classic.
+The numbers above come from a PC with 125 GB of RAM and a 24 GB card. The "Now" column uses the 67G file as updated on 1 January 2027, and "Before" uses the first upload, which has the same size. The smaller 46G version in the same place has not been tested with Maya-Classic.
 
 ```sh
 ./setup.sh --setup --model-dir /path/to/Agnes-3.1-Pro \
