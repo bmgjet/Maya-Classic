@@ -129,6 +129,16 @@ void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_
                      const q4_gpu_caps * caps, bool fast, bool skip_up_group, bool skip_up_rot);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+bool q4g_moe_gather(q4g_stream_t s, int dev, const q4a_moe & a, q4a_moe & o);  // gpu/q4g_moe.cu
+struct q4g_gathered {  // the gather the last moe_up queued, for the moe_down of the same slots
+    const int32_t *         sel;
+    const uint8_t * const * from;
+    const uint8_t * const * to;
+    int32_t                 T;
+};
+static thread_local q4g_gathered gathered_ = {};
+#endif
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                         const q4_gpu_caps * caps, bool fast, bool bf16_out = false, bool * out_contig_act = nullptr,
                         bool * out_f32_swiglu = nullptr);
@@ -461,7 +471,7 @@ void pf_fold() {
         order[i] = i;
     }
     std::sort(order, order + PF_N, [&](int a, int b) { return p.ms[a] > p.ms[b]; });
-    std::printf("prof: %" PRId64 " us of device time in %d groups:\n", (int64_t) (tot * 1000.0f), p.used);
+    std::fprintf(stderr, "prof: %" PRId64 " us of device time in %d groups:\n", (int64_t) (tot * 1000.0f), p.used);
     for (int k = 0; k < PF_N; ++k) {
         const int i = order[k];
         if (p.calls[i] == 0) {
@@ -470,16 +480,17 @@ void pf_fold() {
         const int64_t us   = (int64_t) (p.ms[i] * 1000.0f + 0.5f);           // microseconds, the group total
         const int64_t pc   = (int64_t) (1000.0f * p.ms[i] / (tot > 0.0f ? tot : 1.0f) + 0.5f);  // tenths of a %
         const int64_t each = p.calls[i] > 0 ? us / p.calls[i] : 0;
-        std::printf("  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64
+        std::fprintf(stderr, "  %-13s %8" PRId64 " us %3" PRId64 ".%" PRId64 "%% %6" PRId64 " groups %7" PRId64
                     " us/group\n",
                     pf_names[i], us, pc / 10, pc % 10, (int64_t) p.calls[i], each);
     }
-    std::fflush(stdout);
+    std::fflush(stderr);
     for (int i = 0; i < PF_N; ++i) {
         p.ms[i]    = 0.0f;
         p.calls[i] = 0;
     }
     p.used = 0;
+    (void) Q4G(GetLastError)();  // a span without a time leaves a sticky error the next launch check would report
 }
 
 
@@ -2669,7 +2680,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     // the routed experts: at T <= 8 the fast family where the mask's class lets it through and the shapes fit (one
     // launch per pass, the k_il slots looped inside the work-group), else G7's canonical kernels (bit for bit)
-    void moe_up(const q4_launch & l, const q4a_moe & a) override {
+    void moe_up(const q4_launch & l, const q4a_moe & a0) override {
+        q4a_moe a = a0;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        gathered_ = {};
+        if (tls().fast && q4g_moe_gather(st(l), l.dev, a0, a)) {
+            gathered_ = { a0.sel, a0.down.experts, a.down.experts, a0.T };
+        }
+#endif
         pf_span            pf(*this, l, PF_MOE_UP, a.T > 8);
         const q4g_stream_t s  = st(l);
         const bool         mr = q4a_moe_merged(a);
@@ -2776,7 +2794,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_elem(s, e);
     }
 
-    void moe_down(const q4_launch & l, const q4a_moe & a) override {
+    void moe_down(const q4_launch & l, const q4a_moe & a0) override {
+        q4a_moe a = a0;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (gathered_.sel != nullptr && gathered_.sel == a0.sel && gathered_.from == a0.down.experts && gathered_.T == a0.T) {
+            a.down.experts = gathered_.to;
+        }
+        gathered_ = {};
+#endif
         pf_span            pf(*this, l, PF_MOE_DOWN, a.T > 8);
         const q4g_stream_t s = st(l);
         if (a.down.type == q4::T_FITQ) {

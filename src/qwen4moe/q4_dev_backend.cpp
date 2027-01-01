@@ -2575,7 +2575,13 @@ class dev_backend final : public q4::backend {
         n.kraw           = pt.kraw_need;
         n.t_cap          = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
-        n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
+        // Whether a prompt chunk reads a RAM-held expert once (the batched path through tables: FITQ's, and a tiered
+        // non-FITQ one's without a drive or unpinned tier, whose table entries are device-valid) - the cost model
+        // below compares that against the per-slot path's per-pick reads.
+        const bool tables_batched =
+            q4_dev_forward_tables_batched(m_) ||
+            (tiers_ != nullptr && T >= q4_dev_forward_tier_min_t() && tiers_->n_ram() > 0 && !tiers_->has_drive() && !tiers_->has_unpinned());
+        n.chunk_reads = prefill_ != 0 && !opt_.repeatable && tables_batched;
         const uint64_t win_bytes = windows_.bytes(pt.sl.slot_bytes);
         n.fixed = rec_bytes * (uint64_t) pipe_slots_ + (pt.sl.slot_bytes + pt.kl.clock_slot_bytes + pt.kl.ring_slot_bytes) * n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +

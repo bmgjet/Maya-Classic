@@ -436,6 +436,7 @@ QUANTS = (
 # the other files the setup offers, as shown after the model's name (a GLM download not listed: its own name); also
 # the ones an install can still have though the list no longer offers them (DeepSeek's UD-Q4_K_XL: maya.DS4_BY_HAND)
 OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4_K_XL",
+          ("qwen4moe", "agnes-67g"): "67G",   # (Agnes-3.1-Pro's own GGUF, shown "Agnes-3.1-Pro · 67G")
           # (unsloth's smaller UD quants: maya.DS4_UD, chosen by hand too)
           ("deepseek", "gguf-iq1_s"): "UD-IQ1_S", ("deepseek", "gguf-iq1_m"): "UD-IQ1_M",
           ("deepseek", "gguf-iq2_xxs"): "UD-IQ2_XXS", ("deepseek", "gguf-q2_k_xl"): "UD-Q2_K_XL",
@@ -518,7 +519,8 @@ MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s")
              ("deepseek", "1214-maya-m"): DS4_1214,
              **{(f, k): DS4_1214 for f, k, _, _ in DS4_1214_EXL3_QUANTS},
              **{("hy4", k): HY41 for k in HY41_QUANTS}}
-SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
+SHOWN_KEY = {("qwen4moe", "agnes-67g"): "Agnes-3.1-Pro",   # (Agnes-3.1-Pro runs on the qwen4moe engine: its own name on screen)
+             ("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-m"): DS4_1214_SHOWN,
              ("deepseek", "1214-gguf"): DS4_1214_SHOWN,

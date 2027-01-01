@@ -1576,10 +1576,6 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
     size_t     total_pin   = 0;
     if (batched_pin) {
         for (size_t k = 0; k < ta.size(); ++k) {
-            if (!tabs_[tb[k]].t->is_fitq()) {
-                batched_pin = false;
-                break;
-            }
             total_pin += (size_t) rup(tabs_[ta[k]].t->expert_size(a), 256);
         }
     }
@@ -1645,9 +1641,10 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
         const uint64_t  sb   = A.t->expert_size(a);
         uint8_t * const ram  = const_cast<uint8_t *>(host_ptr(A, a));
         uint8_t * const vram = const_cast<uint8_t *>(B.addr[b]);
-        if (plan_.drop_mmap && B.t->is_fitq()) {
+        if (plan_.drop_mmap) {
             // drop_mmap evicted clean mmap pages of VRAM experts, so read b directly from VRAM instead of
-            // page-faulting it back from disk through expert_host_src(b).
+            // page-faulting it back from disk through expert_host_src(b): a GGUF expert too, whose bytes in VRAM are
+            // the file's (design decision D3).
             if (swap_tmp_.size() < (size_t) sb) {
                 swap_tmp_.resize((size_t) sb);
             }
@@ -1673,6 +1670,23 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
             B.addr[b] = ram;
         }
     }
+    }
+    static const bool check = [] {  // MAYA_Q4_GPU_EXPERT_SWAP_CHECK=1: b's new RAM copy against the file's bytes
+        const char * e = std::getenv("MAYA_Q4_GPU_EXPERT_SWAP_CHECK");
+        return e != nullptr && std::atoi(e) != 0;
+    }();
+    if (check && !a_unp) {
+        static uint64_t n_ok = 0, n_bad = 0;
+        for (size_t k = 0; k < tb.size(); ++k) {
+            const table & B = tabs_[tb[k]];
+            if (!B.t->is_fitq()) {
+                ++(std::memcmp(B.addr[b], B.t->expert_host_src(b), (size_t) B.t->expert_size(b)) == 0 ? n_ok : n_bad);
+            }
+        }
+        if (n_bad != 0 || (n_ok + n_bad) % 3000 < tb.size()) {
+            std::fprintf(stderr, "maya-qwen4moe: swapped experts checked: %llu tensors equal, %llu differ\n",
+                         (unsigned long long) n_ok, (unsigned long long) n_bad);
+        }
     }
     tier_[xa] = q4w_tier::vram;
     tier_[xb] = q4w_tier::ram;

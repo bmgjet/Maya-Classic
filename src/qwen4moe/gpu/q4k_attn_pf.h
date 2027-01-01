@@ -3458,6 +3458,19 @@ Q4_DEV void q4k_attn_pf_deq_kv(const q4_item & it, const q4a_attn & a, uint16_t 
 #endif
 }
 
+// The FA2 bodies take eight query heads a work-group. A model with more per KV head (Agnes: 12) runs ceil(nq / 8)
+// work-groups per KV head; the last one is moved back to end at the KV head's last query head, and the heads it
+// shares with the one before (dup of them, its first) are computed but not written. nq == 8: one group, as always.
+struct q4k_pf_heads {
+    int kv, base, dup;
+};
+Q4A_HD int q4k_pf_groups(int nh, int nkv) { return (nh / nkv + Q4_ATTNPF_GRP - 1) / Q4_ATTNPF_GRP; }
+Q4_DEV q4k_pf_heads q4k_pf_heads_of(const q4a_attn & a, int gy) {
+    const int nq = a.nh / a.kv.nkv, per = q4k_pf_groups(a.nh, a.kv.nkv), sub = gy % per;
+    const int at = sub * Q4_ATTNPF_GRP, lo = q4_min(at, nq - Q4_ATTNPF_GRP);
+    return {gy / per, gy / per * nq + lo, at - lo};
+}
+
 Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_attn & a, const uint16_t * kv_f16,
                             int32_t cap_cells) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -3469,7 +3482,8 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
     if (t0 >= st.T || !q4k_attnpf_fa2_dense(a, t0)) {
         return;
     }
-    const int        g       = it.by();
+    const q4k_pf_heads hg     = q4k_pf_heads_of(a, it.by());
+    const int        g       = hg.kv;
     const int        tid     = it.tid();
     const int        warp    = tid >> 5;
     const int        lane    = tid & 31;
@@ -3493,7 +3507,7 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
         for (int ri = 0; ri < 4; ++ri) {
             const int r  = ri * 32 + (tid >> 3);
             const int q  = r >> 3;
-            const int h  = g * Q4_ATTNPF_GRP + (r & 7);
+            const int h  = hg.base + (r & 7);
             const int t  = t0 + q;
             uint4 *   d4 = reinterpret_cast<uint4 *>(Q_hi + r * Q4_ATTNPF_HD);
             if (t < st.T) {
@@ -3567,14 +3581,14 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
     const int   r1   = r0 + 8;
     const int   t_r0 = t0 + (r0 >> 3);
     const int   t_r1 = t0 + (r1 >> 3);
-    const int   h0   = g * Q4_ATTNPF_GRP + (r0 & 7);
-    const int   h1   = g * Q4_ATTNPF_GRP + (r1 & 7);
+    const int   h0   = hg.base + (r0 & 7);
+    const int   h1   = hg.base + (r1 & 7);
     const float il0  = l0 > 0.0f ? (1.0f / (l0 * 16.0f)) : 0.0f;
     const float il1  = l1 > 0.0f ? (1.0f / (l1 * 16.0f)) : 0.0f;
     Q4_UNROLL
     for (int nt = 0; nt < 32; ++nt) {
         const int d = nt * 8 + (lane & 3) * 2;
-        if (t_r0 < st.T) {
+        if ((r0 & 7) >= hg.dup && t_r0 < st.T) {
             const int64_t off  = ((int64_t) t_r0 * a.nh + h0) * Q4_ATTNPF_HD + d;
             const float   att0 = o_reg[nt][0] * il0;
             const float   att1 = o_reg[nt][1] * il0;
@@ -3585,7 +3599,7 @@ Q4_DEV void q4k_attn_pf_fa2(const q4_item & it, unsigned char * lds, const q4a_a
             *reinterpret_cast<float2 *>(a.out + off) =
                 make_float2(att0 * q4k_attnpf_fast_sigmoid(g2.x), att1 * q4k_attnpf_fast_sigmoid(g2.y));
         }
-        if (t_r1 < st.T) {
+        if ((r1 & 7) >= hg.dup && t_r1 < st.T) {
             const int64_t off  = ((int64_t) t_r1 * a.nh + h1) * Q4_ATTNPF_HD + d;
             const float   att0 = o_reg[nt][2] * il1;
             const float   att1 = o_reg[nt][3] * il1;
@@ -3621,7 +3635,8 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
     if (t0 >= st.T || first >= st.n0 + st.T || (!all_sparse && q4k_attnpf_fa2_dense(a, t0))) {
         return;
     }
-    const int        g       = it.by();
+    const q4k_pf_heads hg     = q4k_pf_heads_of(a, it.by());
+    const int        g       = hg.kv;
     const int        tid     = it.tid();
     const int        warp    = tid >> 5;
     const int        lane    = tid & 31;
@@ -3654,7 +3669,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
         for (int ri = 0; ri < 4; ++ri) {
             const int r  = ri * 16 + (tid >> 3);
             const int q  = r >> 3;
-            const int h  = g * Q4_ATTNPF_GRP + (r & 7);
+            const int h  = hg.base + (r & 7);
             const int t  = t0 + q;
             uint4 *   d4 = reinterpret_cast<uint4 *>(Q_hi + r * Q4_ATTNPF_HD);
             if (t >= 0 && t < st.T) {
@@ -3729,12 +3744,12 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
     const int   r1   = r0 + 8;
     const int   t_r0 = t0 + (r0 >> 3);
     const int   t_r1 = t0 + (r1 >> 3);
-    const int   h0   = g * Q4_ATTNPF_GRP + (r0 & 7);
-    const int   h1   = g * Q4_ATTNPF_GRP + (r1 & 7);
+    const int   h0   = hg.base + (r0 & 7);
+    const int   h1   = hg.base + (r1 & 7);
     auto * stats = static_cast<float2 *>(state);
     // Reuse the output for the unnormalized numerator across windows.
     auto save = [&](int t, int h, int pair, float m, float l) {
-        if (t < 0 || t >= st.T) return;
+        if (t < 0 || t >= st.T || h - hg.base < hg.dup) return;
         const int64_t row = int64_t(t) * a.nh + h;
         if (!(lane & 3)) stats[row] = make_float2(m, l);
         Q4_UNROLL
@@ -3960,7 +3975,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
     Q4_UNROLL
     for (int nt = 0; nt < 32; ++nt) {
         const int d = nt * 8 + (lane & 3) * 2;
-        if (t_r0 >= 0 && t_r0 < st.T) {
+        if ((r0 & 7) >= hg.dup && t_r0 >= 0 && t_r0 < st.T) {
             const int64_t off  = ((int64_t) t_r0 * a.nh + h0) * Q4_ATTNPF_HD + d;
             const float   att0 = o_reg[nt][0] * il0;
             const float   att1 = o_reg[nt][1] * il0;
@@ -3971,7 +3986,7 @@ Q4_DEV void q4k_attn_pf_fa2_sp(const q4_item & it, unsigned char * lds, const q4
             *reinterpret_cast<float2 *>(a.out + off) =
                 make_float2(att0 * q4k_attnpf_fast_sigmoid(g2.x), att1 * q4k_attnpf_fast_sigmoid(g2.y));
         }
-        if (t_r1 >= 0 && t_r1 < st.T) {
+        if ((r1 & 7) >= hg.dup && t_r1 >= 0 && t_r1 < st.T) {
             const int64_t off  = ((int64_t) t_r1 * a.nh + h1) * Q4_ATTNPF_HD + d;
             const float   att0 = o_reg[nt][2] * il1;
             const float   att1 = o_reg[nt][3] * il1;

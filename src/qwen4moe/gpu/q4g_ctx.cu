@@ -577,6 +577,9 @@ uint64_t q4g_integrated_free(uint64_t rt_free, uint64_t rt_total, uint64_t ram_t
     return std::min(rt_free, carve_free > UINT64_MAX - host ? UINT64_MAX : carve_free + host);
 }
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+void q4g_note_device_block(int dev, const void * p, size_t n, bool live);  // gpu/q4g_moe.cu
+#endif
 void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     p_->check_dev(dev);
     p_->use(dev);
@@ -587,6 +590,11 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     switch (kind) {
         case q4_mem::device:
             e = Q4G(Malloc)(&p, n);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (e == Q4G(Success)) {
+                q4g_note_device_block(dev, p, n, true);
+            }
+#endif
             break;
         case q4_mem::host_pinned:
             e = q4g_malloc_host(&p, n);

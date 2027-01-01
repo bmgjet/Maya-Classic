@@ -151,7 +151,7 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
     // Run CLOCK planning and gathers before unpacking, including tail
     // prefetch. Only the partial and merge kernels are gated by fallback.
     q4g_attn(s, a);
-    const unsigned heads = (unsigned) a.kv.nkv;
+    const unsigned heads = (unsigned) (a.kv.nkv * q4k_pf_groups(a.nh, a.kv.nkv));
     const unsigned dense = (a.seq.T_cap + Q4_ATTNPF_FA2_BQ - 1) / Q4_ATTNPF_FA2_BQ;
     const unsigned sparse = (a.seq.T_cap + Q4_ATTNPF_FA2_SP_BQ - 1) / Q4_ATTNPF_FA2_SP_BQ + 1;
     for (int first = 0; first < a.kv.n_ctx; first += cells) {
@@ -172,7 +172,9 @@ bool q4g_attn_pf_packed(q4g_stream_t s, const q4a_attn & in, uint16_t * scratch,
 
 bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_ATTNPF_GRP || a.seq.T_cap < 16) {
+    // the packed path's FA2 bodies take more than eight query heads per KV head (q4k_pf_heads), the others do not
+    const bool wide = a.kv.nkv > 0 && q4k_packed(a.kv) && a.nh > a.kv.nkv * Q4_ATTNPF_GRP && a.nh % a.kv.nkv == 0;
+    if (a.kv.hd != Q4_ATTNPF_HD || a.kv.nkv <= 0 || (a.nh != a.kv.nkv * Q4_ATTNPF_GRP && !wide) || a.seq.T_cap < 16) {
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {

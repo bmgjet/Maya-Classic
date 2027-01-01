@@ -14,12 +14,18 @@
 #include "q4k_attn_packed.h"
 #include "../q4_kv_config.h"
 
+#include <cstdlib>
+
 #if !defined(Q4_GPU_EMU)
 static __global__ void Q4_LAUNCH_BOUNDS(1) q4k_invalidate_entry(q4a_attn_prep a) {
     q4::kvarn::invalidate(a);
 }
 static __global__ void Q4_LAUNCH_BOUNDS(1) q4k_plan_entry(q4a_attn a, int n) {
     q4::kvarn::plan(a, n);
+}
+static __global__ void Q4_LAUNCH_BOUNDS(q4::kvarn::plan_threads) q4k_plan_distinct_entry(q4a_attn a, int n) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4::kvarn::plan_distinct(q4_item(), a, n, reinterpret_cast<uint32_t *>(lds));
 }
 static __global__ void Q4_LAUNCH_BOUNDS(128) q4k_gather_entry(q4a_attn a) {
     q4::kvarn::gather(q4_item(), a, 128);
@@ -136,7 +142,18 @@ void q4g_attn(q4g_stream_t s, const q4a_attn & a0, int ta) {
             if (a.kv.clock_base && a.kp == 4) {
                 auto * plan = &q4k_plan_entry;
                 auto * gather = &q4k_gather_entry;
-                Q4_LAUNCH(plan, dim3(1u), dim3(1u), 0, s, a, n);
+                // the bitmap of a context past ~1M cells would not fit the group-local memory every device has
+                const size_t lds_plan = (size_t) q4::kvarn::plan_lds_words(a.kv.clock_layout.pools) * sizeof(uint32_t);
+                static const bool serial = [] {
+                    const char * e = std::getenv("MAYA_Q4_GPU_KV_PLAN_SERIAL");
+                    return e != nullptr && std::atoi(e) != 0;
+                }();
+                if (!serial && lds_plan <= (32u << 10)) {
+                    auto * pd = &q4k_plan_distinct_entry;
+                    Q4_LAUNCH(pd, dim3(1u), dim3((unsigned) q4::kvarn::plan_threads), lds_plan, s, a, n);
+                } else {
+                    Q4_LAUNCH(plan, dim3(1u), dim3(1u), 0, s, a, n);
+                }
                 Q4G_CHECK(Q4G(GetLastError)());
                 Q4_LAUNCH(gather, dim3(128u), dim3(128u), 0, s, a);
                 Q4G_CHECK(Q4G(GetLastError)());
@@ -170,6 +187,7 @@ void q4g_attn_check() {
     q4g_check_kernel(&q4k_seal_entry, q4::kvarn::seal_threads, "KVarN seal");
     q4g_check_kernel(&q4k_invalidate_entry, 1, "CLOCK invalidate");
     q4g_check_kernel(&q4k_plan_entry, 1, "CLOCK plan");
+    q4g_check_kernel(&q4k_plan_distinct_entry, q4::kvarn::plan_threads, "CLOCK plan, distinct");
     q4g_check_kernel(&q4k_gather_entry, 128, "CLOCK gather");
     q4g_check_kernel(&q4k_packed_entry<64, 0, 0>, 64, "standard packed attention");
 #if !defined(Q4_GPU_HIP)

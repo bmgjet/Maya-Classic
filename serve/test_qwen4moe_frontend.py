@@ -1340,5 +1340,46 @@ class PackTemplate(unittest.TestCase):
                 self.assertEqual(gguf.get("tokenizer.chat_template"), want)
 
 
+class AgnesEffortWords(unittest.TestCase):
+    """Agnes 3.1's template (Agnes-3.1-Pro's GGUF, Agnes AI's own): the Qwen3.x effort vocabulary - xhigh /
+    medium / low beside enable_thinking - without Qwen3.8's "high" alias.  It is Qwen4's for this layer (the
+    engine's thinking close, the turns, the parse rules), and the server's "high" goes as "medium" for it."""
+
+    AGNES = ("{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+             "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+             "{{- raise_exception('Unexpected reasoning effort. "
+             "Supported types are xhigh (default), medium, and low.') }}"
+             "{%- endif %}")
+
+    def test_the_detector(self):
+        self.assertTrue(qwen4moe_chat.is_agnes_template(self.AGNES))
+        self.assertTrue(qwen4moe_chat.is_qwen4_template(self.AGNES))
+        # Qwen3.8's template refuses in the same words but maps "high" to xhigh itself: it stays Qwen3.x's
+        self.assertFalse(qwen4moe_chat.is_agnes_template(
+            (ROOT / "serve" / "chat_template.jinja").read_text(encoding="utf-8")))
+        q4 = qwen4moe_chat.TEMPLATE_FILE.read_text(encoding="utf-8")
+        self.assertFalse(qwen4moe_chat.is_agnes_template(q4))
+        self.assertTrue(qwen4moe_chat.is_qwen4_template(q4))
+
+    def test_the_wrapper_and_the_mapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "chat_template.jinja"
+            path.write_text(self.AGNES + "{{ messages[0].content }}", encoding="utf-8")
+            t = ChatTemplate(path)
+            self.assertTrue(t.qwen4)
+            self.assertTrue(t.qwen4_agnes)
+            self.assertFalse(t.qwen)
+            self.assertEqual(t.thinking_levels(), ["none", "low", "high", "max"])
+        self.assertEqual(qwen4moe_chat.template_kwargs({"reasoning_effort": "high"}, agnes=True),
+                         {"reasoning_effort": "medium"})
+        self.assertEqual(qwen4moe_chat.template_kwargs({"reasoning_effort": "max"}, agnes=True),
+                         {"reasoning_effort": "xhigh"})
+        self.assertEqual(qwen4moe_chat.template_kwargs({"reasoning_effort": "low"}, agnes=True),
+                         {"reasoning_effort": "low"})
+        # Qwen4's own template keeps its words
+        self.assertEqual(qwen4moe_chat.template_kwargs({"reasoning_effort": "high"}),
+                         {"reasoning_effort": "high"})
+
+
 if __name__ == "__main__":
     unittest.main()

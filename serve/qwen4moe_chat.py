@@ -97,9 +97,30 @@ STRING_ONLY = frozenset(("string",))
 # ------------------------------------------------------------------------------------------------ the template
 def is_qwen4_template(source: str) -> bool:
     """Qwen4's template: it writes the effort line itself and gives each tool result a `tool` turn of its own.  (The
-    Qwen3.x templates write a similar effort sentence, but put tool results in a user turn.)"""
-    return "Reasoning effort is set to " in source and any(
-        "<|im_start|>tool" + nl in source for nl in ("\\n", "\n"))
+    Qwen3.x templates write a similar effort sentence, but put tool results in a user turn.)  Agnes 3.1's template
+    (is_agnes_template) belongs to this family for this layer's purposes - the effort line it writes, the
+    <|im_start|> turns, the XML tool calls, the engine's own thinking close - with its own effort words, which
+    template_kwargs maps for it."""
+    return is_agnes_template(source) or (
+        "Reasoning effort is set to " in source and any(
+            "<|im_start|>tool" + nl in source for nl in ("\\n", "\n")))
+
+
+AGNES_EFFORTS = {"high": "medium"}                # the server's levels in Agnes 3.1's words (its effort scale is
+                                                  # low < medium < xhigh; "max" is "xhigh" as ever, and thinking off
+                                                  # is its enable_thinking switch, which takes no effort word)
+
+
+AGNES_EFFORT_REFUSAL = "Supported types are xhigh (default), medium, and low."
+QWEN38_HIGH_ALIAS = "resolved_reasoning_effort == 'high'"
+
+
+def is_agnes_template(source: str) -> bool:
+    """Agnes 3.1's template (Agnes-3.1-Pro's GGUF, Agnes AI's own): the Qwen3.x effort vocabulary - xhigh / medium /
+    low beside enable_thinking - but it refuses "high" by name: Qwen3.8's template (the same refusal's words) maps
+    "high" to xhigh itself, Agnes 3.1's does not, so the server's "high" goes as "medium" for it (AGNES_EFFORTS) and
+    "max" as "xhigh" as ever.  Told apart from Qwen3.8's by the alias's absence."""
+    return AGNES_EFFORT_REFUSAL in source and QWEN38_HIGH_ALIAS not in source
 
 
 class GenerationBlock(Extension):
@@ -113,16 +134,19 @@ class GenerationBlock(Extension):
         return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
-def template_kwargs(kwargs: dict) -> dict:
+def template_kwargs(kwargs: dict, agnes: bool = False) -> dict:
     """The server's template kwargs -> the ones Qwen4's template takes (enable_thinking, reasoning_effort,
     preserve_thinking).  The server's level "max" is the template's "xhigh", "auto" names none (the template's default,
-    high); every other value goes as it is - one the template does not take is its error, with its message."""
+    high); every other value goes as it is - one the template does not take is its error, with its message.  Agnes 3.1's
+    template (agnes: is_agnes_template) takes no "high": its "medium" is the level the server's "high" runs at."""
     out = {k: kwargs[k] for k in TEMPLATE_KEYS if k in kwargs}
     effort = out.get("reasoning_effort")
     if effort == AUTO:
         del out["reasoning_effort"]
     elif effort == "max":
         out["reasoning_effort"] = "xhigh"
+    elif agnes and effort in AGNES_EFFORTS:
+        out["reasoning_effort"] = AGNES_EFFORTS[effort]
     return out
 
 

@@ -60,6 +60,10 @@ class ChatTemplate:
         # Qwen4 (qwen4moe, tools/qwen4/chat_template.jinja): told apart first - the Qwen3.x heuristics below would claim
         # it, and their <think>\n rules do not hold for it.  Its prompt is its template's own (serve/qwen4moe_chat.py)
         self.qwen4 = qwen4moe_chat.is_qwen4_template(self.source)
+        # Agnes 3.1 (Agnes-3.1-Pro's GGUF, its own template): Qwen4's template in another effort's words -
+        # xhigh / medium / low beside enable_thinking, no "high": the server's "high" goes as "medium"
+        # (Qwen3.x's mapping, frontend.QWEN_EFFORT), "max" as "xhigh" as ever
+        self.qwen4_agnes = self.qwen4 and qwen4moe_chat.is_agnes_template(self.source)
         # GLM-5.x: the template knows reasoning_effort "low" and "high" only - anything else, an absent one included,
         # is "Max", its most verbose - and it always opens <think> (no enable_thinking).  The server's levels are
         # GLM's own (low / high / max, or thinking off: the think block closed the way the template writes a turn
@@ -163,7 +167,7 @@ class ChatTemplate:
             # given the options it takes, the server's levels in its words (serve/qwen4moe_chat.py)
             return self.template.render(messages=messages, tools=qwen4moe_chat.template_tools(tools),
                                         add_generation_prompt=add_generation_prompt,
-                                        **qwen4moe_chat.template_kwargs(kwargs))
+                                        **qwen4moe_chat.template_kwargs(kwargs, agnes=self.qwen4_agnes))
         if self.deepseek:
             # Pinned, reviewed upstream encoder: keep its roles, tool ordering,
             # namespace semantics, tasks and thinking policy in one implementation.

@@ -136,6 +136,17 @@ public:
         e.referenced = true;
     }
 
+    // The first pass over distinct pools, one caller per pool, from many threads at once: a hit is pinned and
+    // reported (the callers add up their hits for pinned_add), a miss is left for request().
+    Q4_CLOCK_HD bool pin_distinct(int p) {
+        const int f = lookup(p);
+        if (f < 0) return false;
+        frames[f].pin = state->epoch;
+        frames[f].referenced = true;
+        return true;
+    }
+    Q4_CLOCK_HD int * pinned_count() { return &state->pinned; }
+
     // Second pass reserves unique misses. Overflow falls back to mapped KV.
     Q4_CLOCK_HD void request(int p) {
         if (p < 0 || p >= l.pools || !state->epoch || directory[p] || state->pinned == l.capacity) return;

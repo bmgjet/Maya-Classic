@@ -19,6 +19,7 @@
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_step.h"
 #include "q4_dev_weights.h"
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -285,12 +286,30 @@ bool q4_dev_forward_tables_batched(const q4::model & m);
 
 // Whether moe() uses the batched grouped-GEMM prompt path (`pf`) for a chunk of T inputs. FITQ routed experts keep
 // the batched path even when drive-tier experts are present because prepare() stages every selected drive-tier expert
-// into the ring and updates the device pointer tables before `pf` launches; non-FITQ contiguous tables keep the
-// !has_drive guard.
-inline bool q4_dev_forward_moe_batched(int64_t T, bool prefill, bool has_drive, const q4_wdesc & down) {
+// into the ring and updates the device pointer tables before `pf` launches; a non-FITQ table keeps the !has_drive and
+// !has_unpinned guards: the grouped GEMM (both its canonical and F16 bodies) reads an expert through its device table
+// entry (q4d_expert), and a VRAM or pinned-RAM entry is a device-valid address under unified addressing, while a
+// drive-tier expert (read on demand into a ring) or an unpinned host one has no entry the kernel can read - its rows
+// would stay unwritten, so those keep the per-slot path.  A tiered non-FITQ model batches from T >= 2048 only: measured
+// on a 3090 with a 55 GiB RAM-held pool, the grouped body's narrow tiles cost it below that (512: 31 tok/s against the
+// per-slot path's 43; 2048: 50 against 26.5), so small chunks - a parallel start's fair decode depends on them - keep
+// the per-slot path.
+// The smallest chunk a tiered non-FITQ model batches: 64 by default, as the grouped body stages RAM experts in bulk
+// (gpu/q4g_pf_tc.cu); MAYA_Q4_GPU_TIER_BATCH_MIN_T overrides it (2048: the gate measured without staging).
+inline int64_t q4_dev_forward_tier_min_t() {
+    static const int64_t v = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_TIER_BATCH_MIN_T");
+        return e != nullptr && std::atoll(e) > 0 ? (int64_t) std::atoll(e) : (int64_t) 64;
+    }();
+    return v;
+}
+
+inline bool q4_dev_forward_moe_batched(int64_t T, bool prefill, bool has_drive, bool has_unpinned,
+                                       const q4_wdesc & down) {
     return T > 8 && prefill &&
            ((down.experts == nullptr && down.data != nullptr && !has_drive) ||
-            (down.type == q4::T_FITQ && down.experts != nullptr));
+            (down.type == q4::T_FITQ && down.experts != nullptr) ||
+            (down.experts != nullptr && !has_drive && !has_unpinned && T >= q4_dev_forward_tier_min_t()));
 }
 
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).

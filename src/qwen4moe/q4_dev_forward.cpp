@@ -935,8 +935,9 @@ struct runner {
         e.n_ff     = (int32_t) nff;
         e.n_embd   = (int32_t) d.E;
         e.n_expert = (int32_t) ne;
-        const bool has_drive = f.tiers != nullptr && f.tiers->has_drive();
-        const bool pf        = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, e.down);
+        const bool has_drive    = f.tiers != nullptr && f.tiers->has_drive();
+        const bool has_unpinned = f.tiers != nullptr && f.tiers->has_unpinned();
+        const bool pf           = q4_dev_forward_moe_batched(T, prefill_on(f), has_drive, has_unpinned, e.down);
         const bool will_lane = !pf && f.lane != nullptr && f.lane->on && T <= f.lane->t_max && f.tiers != nullptr &&
                                !f.tiers->has_drive() && (f.tiers->profile_out.empty() || f.sel_log) &&
                                (f.fast & q4fast_experts) != 0 && e.gate_up.type == q4::T_FITQ &&
@@ -976,8 +977,10 @@ struct runner {
         // (4.3's tiles and cols: the expert's rows, its slots' columns), silu(gate) * up, the shared expert as
         // before, one grouped launch of the down rows into the lane buffer, then the slots summed in slot order
         // with the router weights and the shared expert added. A slot's result does not depend on where it lands,
-        // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
-        // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
+        // so this is the per-slot path's arithmetic; a drive- or unpinned-tier expert (its rows would stay unwritten -
+        // the grouped GEMM reads an expert through its device table entry, and only a VRAM or pinned-RAM entry is
+        // device-valid) or an input short of a batch keeps the per-slot path. A routing profile reads the selection
+        // back to the host
         // (above) and keeps the batched path: the read-back is accounting, not placement.
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
@@ -1923,7 +1926,9 @@ struct runner {
 }  // namespace
 
 bool q4_dev_forward_tables_batched(const q4::model & m) {
-    return m.file().is_fitq();  // (moe(): `e.down.type == q4::T_FITQ && e.down.experts != nullptr` keeps the batched path)
+    return m.file().is_fitq();  // (moe(): FITQ routed experts keep the batched path through their tables; a tiered
+                                //  non-FITQ model's tables go batched too without a drive or unpinned tier -
+                                //  q4_dev_forward_moe_batched - which the chunk-reads cost model pairs with this)
 }
 
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,

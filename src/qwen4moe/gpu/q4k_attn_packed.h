@@ -42,6 +42,60 @@ Q4_DEV void plan(const q4a_attn & a, int n) {
     }
 }
 
+// plan() with the sub-batch's requests made distinct first: its tokens ask for mostly the same pools, and the one
+// thread of plan() walks each of their lists twice (32 tokens x 512 pools x 2). Here NT threads mark the pools in a
+// group-local bitmap and pin the hits; thread 0 then reserves only the distinct misses, in pool order. Which frame a
+// miss lands in can differ from plan()'s; what a frame holds, and so what attention reads, cannot.
+// lds: plan_lds_words(pools) words, the bitmap then one summary bit per bitmap word.
+constexpr int plan_threads = 256;
+Q4A_HD int plan_lds_words(int pools) { const int w = (pools + 31) / 32; return w + (w + 31) / 32; }
+
+Q4_DEV void plan_distinct(const q4_item & it, const q4a_attn & a, int n, uint32_t * lds) {
+    const auto & st = *a.seq.step;
+    auto cache = residency(a.kv, st.slot);
+    const int tid = it.tid(), pools = a.kv.clock_layout.pools;
+    const int all = a.kv.k_bits ? (st.n0 + st.T) / width * 32 : (st.n0 + st.T) / 4;
+    const int complete = all < pools ? all : pools;
+    const int words = (complete + 31) / 32, sums = (words + 31) / 32;
+    uint32_t * const sum = lds + words;
+    if (!tid) cache.begin();
+    for (int i = tid; i < words + sums; i += plan_threads) lds[i] = 0;
+    q4_sync(it);
+    for (int t = a.t0; t < st.T && t < a.t0 + n; ++t) {
+        const int32_t * ids = a.pools + int64_t(t) * a.ld_pools;
+        for (int j = tid; j < a.n_sel[t]; j += plan_threads) {
+            const int p = ids[j];
+            if (p < 0 || p >= complete) continue;
+            if (!a.kv.clock_prefetch && q4a_in_tail(a.kv, st.n0 + t, p * 4)) continue;
+            const uint32_t bit = 1u << (p % 32);
+            if (!(lds[p / 32] & bit)) atomicOr(lds + p / 32, bit);
+        }
+    }
+    q4_sync(it);
+    int hits = 0;
+    for (int w = tid; w < words; w += plan_threads) {
+        uint32_t left = lds[w];
+        for (uint32_t m = left; m; m &= m - 1) {
+            const int b = __ffs((int) m) - 1;
+            if (cache.pin_distinct(w * 32 + b)) {
+                left &= ~(1u << b);
+                ++hits;
+            }
+        }
+        lds[w] = left;
+        if (left) atomicOr(sum + w / 32, 1u << (w % 32));
+    }
+    if (hits) atomicAdd(cache.pinned_count(), hits);
+    q4_sync(it);
+    if (tid) return;
+    for (int s = 0; s < sums; ++s) {
+        for (uint32_t ws = sum[s]; ws; ws &= ws - 1) {
+            const int w = s * 32 + __ffs((int) ws) - 1;
+            for (uint32_t m = lds[w]; m; m &= m - 1) cache.request(w * 32 + __ffs((int) m) - 1);
+        }
+    }
+}
+
 Q4_DEV void gather(const q4_item & it, const q4a_attn & a, int blocks) {
     const int slot = a.seq.step->slot;
     const auto & kv = a.kv;
